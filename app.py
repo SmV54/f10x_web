@@ -80686,16 +80686,30 @@ def _verbas_media_adiant13(id_cliente):
     by_cod = {}
     for row in sorted(rows, key=lambda x: 0 if int(x.get("id_cliente") or 0) == 0 else 1):
         by_cod[int(row.get("cod_rubr") or 0)] = row
-    cods, horas, desc = [], set(), {}
+    cods, horas, desc, ultimo = [], set(), {}, set()
     for cod, row in by_cod.items():
-        if (str(row.get("inc_adto13") or "").strip().upper() in ("S", "MAN")
+        inc = str(row.get("inc_adto13") or "").strip().upper()
+        if (inc in ("S", "MAN", "UL")
                 and str(row.get("tp_rubr") or "") == "1"
                 and cod != VERBA_PERICULOSIDADE):
             cods.append(cod)
-            if str(row.get("unid_verba") or "").upper() == "H":
+            if inc == "UL":
+                ultimo.add(cod)
+            elif str(row.get("unid_verba") or "").upper() == "H":
                 horas.add(cod)
             desc[cod] = (row.get("dsc_rubr") or "").strip()
+    # 'UL' (Ultimo Lancamento): verba de valor FIXO, como o CARGO DE CONFIANCA
+    # (1005) do cliente 30. Nao e media: vale o ultimo valor lancado no ano
+    # x perc% x avos/12, como o salario. Ate 30/11/2026 o adiantamento so lia
+    # 'S'/'MAN' e a 1005 (cadastrada 'MAN') saia pela media: com o F10-S
+    # comecando em 07/2026, 4 meses / 11 -> 261,82 no lugar de 720,00.
+    # _medias_adiant13 le este conjunto (as quatro chamadas ficam iguais).
+    _ADIANT13_UL[int(id_cliente or 0)] = ultimo
     return cods, horas, desc
+
+
+# {id_cliente: {cod}} das verbas 'UL' do adiantamento (ver _verbas_media_adiant13)
+_ADIANT13_UL = {}
 
 
 def _avos_adm_adiant13(ano, mes_folha, f, afastamentos=None):
@@ -80877,9 +80891,17 @@ def _medias_adiant13(id_cliente, id_empresa, mat, sal_hora_c,
     # Verba em horas: a média leva o adicional da rubrica, como a hora extra
     # do mês (0074 → × 2, 0073 → × 1,5) — SMV 02/10/2026.
     _pct = _pct_rubricas(id_cliente)
+    _ul = _ADIANT13_UL.get(int(id_cliente or 0), set())
     for c in sorted(set(soma_val) | set(soma_qtd)):
         pct_c = _pct.get(c, 0) if c in verbas_hora else 0
-        if c in verbas_hora:
+        ultimo = c in _ul
+        if ultimo:
+            # 'UL': ultimo valor > 0 lancado no ano, sem dividir por meses
+            avg_min = 0
+            _lanc = [p for f, p in sorted(por_mes.get(c, {}).items()) if p["val"] > 0]
+            base  = _lanc[-1]["val"] if _lanc else 0
+            unid  = "V"
+        elif c in verbas_hora:
             avg_min = soma_qtd.get(c, 0) / meses
             base    = round(avg_min * sal_hora_c / 60 * (1 + pct_c / 100))
             unid    = "H"
@@ -80901,6 +80923,7 @@ def _medias_adiant13(id_cliente, id_empresa, mat, sal_hora_c,
                 "base":     base,
                 "val":      val,
                 "por_mes":  [por_mes[c][f] for f in sorted(por_mes.get(c, {}))],
+                "ultimo":   ultimo,
             })
     return detalhe
 
@@ -81250,6 +81273,10 @@ def _pdf_memoria_adiant13(empresa_nm, anomes, matr, nome, sal_mes, sal_hora_c,
                 media = (f"{_horas_conv(d['avg_min'])}<br/>"
                          f"× {_sal_hora_txt(sal_hora_c)}/h{_mult_txt(d.get('pct', 0))}<br/>"
                          f"= {_fmt_brl(d['base'])}")
+            elif d.get("ultimo"):
+                # 'UL' (cargo de confianca): o ultimo valor, nao a media
+                acum  = "Último lançamento"
+                media = f"{_fmt_brl(d['base'])} (valor fixo, sem média)"
             else:
                 acum  = _fmt_brl(d["soma_val"])
                 media = _fmt_brl(d["base"])
