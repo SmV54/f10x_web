@@ -4382,6 +4382,7 @@ def rel_aumento_pdf():
     mats_raw     = request.args.get("mats", "").strip()
     mats_lista   = [int(m) for m in mats_raw.split(",") if m.strip().isdigit()] if mats_raw else []
     novo_sal_direto = int(request.args.get("novo_sal", "0") or 0)
+    piso_cents      = int(request.args.get("piso", "0") or 0)
 
     if len(vigencia_raw) != 6 or not vigencia_raw.isdigit():
         vigencia_raw = str(session.get("anomes_atual") or "")
@@ -4437,7 +4438,7 @@ def rel_aumento_pdf():
 
     registros = []
     try:
-        q = supabase.table("tab_cad").select("matricula, nome, dtadm, vrsalfx") \
+        q = supabase.table("tab_cad").select("matricula, nome, dtadm, vrsalfx, undsalfixo") \
             .eq("id_empresa", id_empresa).eq("situacao", "A").order("nome")
         if mats_lista:
             q = q.in_("matricula", mats_lista)
@@ -4455,6 +4456,17 @@ def rel_aumento_pdf():
             sal_novo = novo_sal_direto
             perc_ap  = (sal_novo / sal_at - 1) * 100 if sal_at else 0.0
             prop, meses = 1.0, 12
+        # Piso: o mesmo critério do /rel_aumento
+        obs = ""
+        if piso_cents > 0 and not (novo_sal_direto > 0 and len(mats_lista) == 1):
+            if str(f.get("undsalfixo") or "M").upper()[:1] not in ("M", ""):
+                obs = "hora/dia"
+            elif sal_novo < piso_cents:
+                sal_novo = piso_cents
+                perc_ap  = (sal_novo / sal_at - 1) * 100 if sal_at else 0.0
+                obs = "piso"
+            if sal_novo == sal_at:
+                continue
         registros.append({
             "mat":          mat,
             "nome":         f.get("nome", ""),
@@ -4465,16 +4477,21 @@ def rel_aumento_pdf():
             "perc_ap_fmt":  f"{perc_ap:.2f}".replace(".", ","),
             "sal_novo_fmt": _fsal(sal_novo),
             "diff_fmt":     _fsal(sal_novo - sal_at),
+            "obs":          obs,
         })
 
     rows = [[f"{int(r['mat'] or 0):06d}", r["nome"], r["dtadm_fmt"],
              r["meses"], r["prop_fmt"] + "%", r["sal_atual_fmt"],
-             r["perc_ap_fmt"] + "%", r["sal_novo_fmt"], r["diff_fmt"]]
+             r["perc_ap_fmt"] + "%",
+             r["sal_novo_fmt"] + (f" ({r['obs']})" if r["obs"] else ""),
+             r["diff_fmt"]]
             for r in registros]
 
     vig_fmt = f"{vigencia_raw[4:6]}/{vigencia_raw[:4]}"
     sub     = (f"Vigência: {vig_fmt} · {percentual:.2f}% · "
                f"{MOTIVO_LABEL.get(motivo_raw, motivo_raw)}")
+    if piso_cents > 0:
+        sub += f" · Piso R$ {_fsal(piso_cents)}"
     return _pdf_tabela("Simulação/Alteração de Salário",
                        ["Mat.", "Funcionário", "Dt.Adm.", "Meses", "Prop.",
                         "Sal.Atual", "% Apl.", "Sal.Novo", "Diferença"],
@@ -32765,6 +32782,7 @@ def cad_aumento():
     p_vr_superior = request.args.get("vr_superior", "").strip()       # centavos
     p_nao_ficha   = request.args.get("nao_ficha",   "N").upper().strip()
     p_novo_sal    = request.args.get("novo_sal",    "").strip()       # centavos
+    p_piso        = request.args.get("piso",        "").strip()       # centavos
 
     funcionarios = []
     if mats_lista:
@@ -32863,6 +32881,7 @@ def cad_aumento():
         p_vr_superior=vr_superior_str,
         p_nao_ficha=p_nao_ficha,
         p_novo_sal=_cents_to_str(p_novo_sal, "") if p_novo_sal.isdigit() else "",
+        p_piso=_cents_to_str(p_piso, "") if p_piso.isdigit() else "",
     )
 
 
@@ -32894,6 +32913,10 @@ def rel_aumento():
     # Novo salário informado direto (centavos) — usado quando o funcionário não tem
     # salário anterior (admitido com salário 0), pois não há como aplicar percentual sobre 0.
     novo_sal_direto = int(request.args.get("novo_sal", "0") or 0)
+    # Piso (centavos): salário mínimo depois do reajuste, para a seleção de
+    # vários funcionários. Quem ficar abaixo com o percentual sobe para o piso
+    # (ex.: piso da categoria 1.770,00 + 5% para os demais). Só mensalista.
+    piso_cents = int(request.args.get("piso", "0") or 0)
 
     # Validação mínima
     if len(vigencia_raw) != 6 or not vigencia_raw.isdigit():
@@ -32925,6 +32948,8 @@ def rel_aumento():
         faixa_label = f"{len(mats_lista)} funcionário(s) selecionado(s) · faixa {faixa_str}"
     else:
         faixa_label = faixa_str
+    piso_fmt = (f"R$ {piso_cents/100:,.2f}".replace(",","X").replace(".",",").replace("X",".")
+                if piso_cents > 0 else "")
 
     def _fsal(c):
         if c is None:
@@ -32977,7 +33002,7 @@ def rel_aumento():
     registros = []
     try:
         q = (supabase.table("tab_cad")
-             .select("matricula, nome, dtadm, vrsalfx")
+             .select("matricula, nome, dtadm, vrsalfx, undsalfixo")
              .eq("id_empresa", id_empresa)
              .eq("situacao", "A")
              .order("nome"))
@@ -33008,6 +33033,21 @@ def rel_aumento():
             perc_ap  = (sal_novo / sal_at - 1) * 100 if sal_at else 0.0
             prop     = 1.0
             meses    = 12
+        # Piso: o reajuste (integral ou proporcional) que não alcança o piso
+        # vira o piso. Horista/diarista ficam fora: o salário é da hora/dia.
+        obs_piso = ""
+        if piso_cents > 0 and not (novo_sal_direto > 0 and len(mats_lista) == 1):
+            _und = str(f.get("undsalfixo") or "M").upper()[:1]
+            if _und not in ("M", ""):
+                obs_piso = "sem piso (salário por hora/dia)"
+            elif sal_novo < piso_cents:
+                sal_novo = piso_cents
+                perc_ap  = (sal_novo / sal_at - 1) * 100 if sal_at else 0.0
+                obs_piso = "elevado ao piso"
+            # Só o piso (0%): quem já ganha acima não muda — sem histórico
+            # nem S-2206 de diferença zero.
+            if sal_novo == sal_at:
+                continue
         diff     = sal_novo - sal_at
 
         if gravar_flag:
@@ -33083,11 +33123,13 @@ def rel_aumento():
             "_sal_at":         sal_at,
             "_sal_novo":       sal_novo,
             "_diff":           diff,
+            "obs_piso":        obs_piso,
         })
 
     total_atual = sum(r["_sal_at"]  for r in registros)
     total_novo  = sum(r["_sal_novo"] for r in registros)
     total_diff  = total_novo - total_atual
+    qtd_piso    = sum(1 for r in registros if r["obs_piso"] == "elevado ao piso")
 
     # URL para gravar (usado no botão de simulação → gravar)
     args_gravar = request.query_string.decode()
@@ -33106,6 +33148,7 @@ def rel_aumento():
         "vr_superior": vr_sup,
         "nao_ficha":   "S" if nao_ficha else "N",
         "novo_sal":    novo_sal_direto or "",
+        "piso":        piso_cents or "",
     })
     url_voltar = f"/cad_aumento?{_voltar_qs}"
 
@@ -33120,6 +33163,8 @@ def rel_aumento():
         vigencia_fmt=vigencia_fmt,
         percentual_fmt=percentual_fmt,
         reajuste_obs=reajuste_obs,
+        piso_fmt=piso_fmt,
+        qtd_piso=qtd_piso,
         tipo_label=TIPO_LABEL.get(tipo, str(tipo)),
         motivo_label=MOTIVO_LABEL.get(motivo_raw, motivo_raw),
         faixa_label=faixa_label,

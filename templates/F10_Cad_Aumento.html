@@ -273,6 +273,20 @@ body { font-family: var(--sans); background: var(--bg); color: var(--label); min
                                 oninput="maskNovoSal(this)" onfocus="this.select()">
                         </div>
                     </div>
+                    {% elif funcionarios|length > 1 %}
+                    <div style="margin-left:auto;padding-left:24px;border-left:2px solid #e2e8f0;">
+                        <div class="opcao-label" style="color:#2a7de1;font-weight:700;">Piso (opcional)</div>
+                        <div style="display:flex;align-items:center;gap:6px;">
+                            <span style="font-size:13px;font-weight:600;color:#475569;">R$</span>
+                            <input type="text" id="piso" class="input-std"
+                                value="{{ p_piso }}" placeholder="0,00" style="width:140px;text-align:right;font-family:var(--mono);"
+                                inputmode="numeric"
+                                oninput="maskPiso(this)" onfocus="this.select()">
+                        </div>
+                        <div style="font-size:11px;color:#64748b;margin-top:4px;max-width:260px;">
+                            Quem ficar abaixo deste valor com o percentual passa a ganhar o piso. Só mensalistas.
+                        </div>
+                    </div>
                     {% endif %}
                 </div>
             </div>
@@ -487,6 +501,10 @@ function maskNovoSal(el) {
     el.value = fmtCur(cents / 100);
     syncPercentual(el);
 }
+function maskPiso(el) {
+    var digits = el.value.replace(/\D/g, '');
+    el.value = digits ? fmtCur(parseInt(digits, 10) / 100) : '';
+}
 ['vr_inferior', 'vr_superior'].forEach(function(id) {
     var el = document.getElementById(id);
     if (!el) return;
@@ -537,6 +555,12 @@ async function processar() {
     var percRaw = document.getElementById('percentual').value.replace(',', '.');
     var percentual = parseFloat(percRaw);
 
+    // Piso (vários funcionários): com piso, o percentual pode ficar em 0
+    // (só eleva ao piso quem está abaixo).
+    var pisoEl = document.getElementById('piso');
+    var pisoCents = pisoEl ? Math.round(parseCur(pisoEl.value) * 100) : 0;
+    if (pisoCents > 0 && (isNaN(percentual) || percRaw.trim() === '')) percentual = 0;
+
     if (semSalarioAnterior) {
         // Funcionário sem salário anterior (cadastrado com salário 0): não há como
         // calcular percentual — aceita o novo salário informado direto (em R$).
@@ -545,7 +569,7 @@ async function processar() {
         }
         percentual = 0;  // o servidor usará o novo salário direto
     } else {
-        if (isNaN(percentual) || percentual === 0) {
+        if (isNaN(percentual) || (percentual === 0 && pisoCents <= 0)) {
             alert('Informe o percentual de reajuste (deve ser diferente de zero).'); return;
         }
         if (percentual < 0) {
@@ -572,6 +596,7 @@ async function processar() {
     p.set('vigencia',    vigencia.replace(/-/g, '').slice(0, 6));  // YYYYMMDD → YYYYMM
     p.set('percentual',  percentual.toFixed(2));
     if (usaValorDireto && novoSalCents > 0) p.set('novo_sal', novoSalCents);
+    if (pisoCents > 0) p.set('piso', pisoCents);
     p.set('tipo',        tipo);
     p.set('motivo',      motivo);
     p.set('gravar',      gravar);

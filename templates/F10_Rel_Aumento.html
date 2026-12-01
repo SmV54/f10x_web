@@ -265,6 +265,12 @@ tbody td.nome { font-weight: 500; color: #1e293b; }
             <span class="param-valor mono">{{ percentual_fmt }}%</span>
             {% if reajuste_obs %}<span style="display:block;font-size:11px;color:#2a7de1;font-weight:600;">{{ reajuste_obs }}</span>{% endif %}
         </div>
+        {% if piso_fmt %}
+        <div class="param-item">
+            <span class="param-label">Piso</span>
+            <span class="param-valor mono">{{ piso_fmt }}</span>
+        </div>
+        {% endif %}
         <div class="param-item">
             <span class="param-label">Tipo de Aumento (2.5)</span>
             <span class="param-valor">{{ tipo_label }}</span>
@@ -290,6 +296,12 @@ tbody td.nome { font-weight: 500; color: #1e293b; }
             <div class="resumo-card-label">Aumento total (R$)</div>
             <div class="resumo-card-valor laranja">{{ total_diff_fmt }}</div>
         </div>
+        {% if piso_fmt %}
+        <div class="resumo-card">
+            <div class="resumo-card-label">Elevados ao piso</div>
+            <div class="resumo-card-valor azul">{{ qtd_piso }}</div>
+        </div>
+        {% endif %}
     </div>
     {% endif %}
 
@@ -324,7 +336,7 @@ tbody td.nome { font-weight: 500; color: #1e293b; }
                     <td class="r"><span class="tag-prop">{{ r.prop_fmt }}%</span></td>
                     <td class="r mono">{{ r.sal_atual_fmt }}</td>
                     <td class="r mono">{{ r.perc_aplicado_fmt }}%</td>
-                    <td class="r mono" style="font-weight:600;">{{ r.sal_novo_fmt }}</td>
+                    <td class="r mono" style="font-weight:600;">{{ r.sal_novo_fmt }}{% if r.obs_piso %}<span style="display:block;font-size:10px;font-weight:600;color:{{ '#2a7de1' if r.obs_piso == 'elevado ao piso' else '#b45309' }};">{{ r.obs_piso }}</span>{% endif %}</td>
                     <td class="r diff-pos">{{ r.diff_fmt }}</td>
                 </tr>
                 {% endfor %}
