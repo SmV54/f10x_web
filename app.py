@@ -2709,6 +2709,54 @@ def _set_pref(codigo, texto, valor=None, id_empresa=0):
         return False, str(e)
 
 
+# Hora extra: outras verbas na base (Preferências, código he_base_extra).
+# Lista de códigos do cliente, ex. "1003" (QUEBRA DE CAIXA do cliente 30),
+# que somam na base de TODA rubrica de hora extra (is_hora_extra), além do
+# "Soma na base" da própria rubrica. Existe porque as 0073/0074 são da base
+# padrão: uma verba do cliente (>= 1000) não pode ir no "Soma na base" delas
+# — em outro cliente a 1003 é outra coisa — e uma cópia da 0073 só do
+# cliente sai duplicada no S-1010, nas telas e nas médias.
+# O id_cliente vem explícito: o cálculo nem sempre roda com sessão.
+PREF_HE_BASE_EXTRA = "he_base_ext"     # tab_tabela_cli.codigo tem 12 caracteres
+
+
+def _he_base_extra(id_cliente):
+    """Códigos (int) das verbas extras na base da hora extra do cliente."""
+    if not id_cliente:
+        return []
+    try:
+        r = (supabase.table("tab_tabela_cli")
+             .select("texto")
+             .eq("id_cliente", id_cliente)
+             .eq("id_empresa", 0)
+             .eq("num_tabela", "1001")
+             .eq("codigo", PREF_HE_BASE_EXTRA)
+             .eq("situacao", "A")
+             .limit(1).execute())
+        txt = str((r.data or [{}])[0].get("texto") or "")
+    except Exception as e:
+        print(f"[he_base_extra] falha ao ler: {e}")
+        return []
+    cods = []
+    for s in re.split(r"[^0-9]+", txt):
+        if s and int(s) and int(s) not in cods:
+            cods.append(int(s))
+    return cods
+
+
+def _vsb_com_extra(vsb, extras):
+    """O "Soma na base" da rubrica com as verbas extras do cliente no fim."""
+    atuais = []
+    for s in str(vsb or "").split(","):
+        s = s.strip()
+        if s.isdigit() and int(s) not in atuais:
+            atuais.append(int(s))
+    for c in extras or []:
+        if c not in atuais:
+            atuais.append(c)
+    return ",".join(str(c) for c in atuais)
+
+
 def _ctx_relatorio():
     """Contexto comum para todas as páginas de relatório."""
     return dict(
@@ -2732,6 +2780,7 @@ def preferencias():
         "ordem_rel":     _get_pref("ordem_rel",     "mat"),
         "menu_num": _get_pref("menu_num", "S"),
         "adto_insalub":  _get_pref("adto_insalub",  "N"),
+        "he_base_extra": ", ".join(f"{c:04d}" for c in _he_base_extra(session.get("id_cliente"))),
         # Quem parou no mês e o adiantamento (0 a 4) — ver ADTO_AFAST_OPCOES
         # e ADTO_FERIAS_OPCOES. Default "0": sem a regra escolhida o cálculo
         # não roda e explica.
@@ -10038,7 +10087,7 @@ def _calc_rescisao_nucleo(body, sim=None):
     try:
         r_rub = (supabase.table("tab_rubrica")
                  .select("cod_rubr, dsc_rubr, tp_rubr, unid_verba, inc_rescisao, tpr_inc_cp, tpr_inc_irrf, tpr_inc_fgts, "
-                         "percentual, verbas_somabase")
+                         "percentual, verbas_somabase, is_hora_extra")
                  .in_("id_cliente", [0, id_cliente]).eq("situacao", "A").order("cod_rubr").execute())
         rubrics = r_rub.data or []
     except Exception:
@@ -10056,6 +10105,7 @@ def _calc_rescisao_nucleo(body, sim=None):
     # rescisão: tipo (1=provento/2=desconto) e incidências de rescisão (tpr_inc_*).
     # Incidência: "11" incide (INSS/IRRF/FGTS); FGTS também aceita "S" (verba 17).
     _rubr_full = {}
+    _he_extra_r = _he_base_extra(id_cliente)
     for r in rubrics:
         c = int(r.get("cod_rubr") or 0)
         if c:
@@ -10068,6 +10118,10 @@ def _calc_rescisao_nucleo(body, sim=None):
                 "pct":  float(r.get("percentual") or 0),
                 "vsb":  str(r.get("verbas_somabase") or "").strip(),
             }
+            # Verbas do cliente na base da hora extra (Preferências,
+            # he_base_extra), como no cálculo da folha.
+            if r.get("is_hora_extra") and _he_extra_r:
+                _rubr_full[c]["vsb"] = _vsb_com_extra(_rubr_full[c]["vsb"], _he_extra_r)
 
     # ── Verbas digitadas na FOLHA NORMAL do mês de quem está sendo desligado ──
     # No mês do desligamento não há folha normal para ele: o cálculo da folha
@@ -10873,13 +10927,22 @@ def _calc_rescisao_nucleo(body, sim=None):
                 mult_m = 1 + pct_m / 100
                 sh_m, obs_sb_m = sal_hora_man, ""
                 if ri_m.get("vsb") and qhm:
+                    _vals_b = {**adics_mes_r, **ul_mes_r}
+                    # Verba extra do cliente (he_base_extra, ex. 1003 QUEBRA
+                    # DE CAIXA) que não é adicional nem UL: vale o digitado
+                    # nesta rescisão.
+                    for _c in _he_extra_r:
+                        if _c not in _vals_b:
+                            _vals_b[_c] = sum(int(_rw.get("valor") or 0)
+                                              for _rw in manual_mov.get(mat, [])
+                                              if int(_rw.get("cod_verba") or 0) == _c)
                     _som = 0
                     for _s in ri_m["vsb"].split(","):
                         try:
                             _c = int(_s.strip())
                         except ValueError:
                             continue
-                        _som += int({**adics_mes_r, **ul_mes_r}.get(_c, 0))
+                        _som += int(_vals_b.get(_c, 0))
                     if _som > 0:
                         sh_m = _sal_hora_exato(sal_mes + _som, "M", qhm)
                         obs_sb_m = (f"base {_fmt_brl(sal_mes)} + {_fmt_brl(_som)} "
@@ -55922,6 +55985,15 @@ def _salvar_memorias_etapa1(id_empresa, anomes, cnpj_fmt, empresa_nm, linhas, id
                     }
     except Exception:
         pass
+    # Verbas do cliente que também somam na base da hora extra (Preferências,
+    # he_base_extra — ex.: 1003 QUEBRA DE CAIXA do cliente 30). Entram no
+    # "Soma na base" das rubricas de hora extra só aqui, em memória.
+    _he_extra = _he_base_extra(id_cliente)
+    if _he_extra:
+        for _ri_he in rubricas_info.values():
+            if _ri_he.get("is_hora_extra"):
+                _ri_he["verbas_somabase"] = _vsb_com_extra(
+                    _ri_he.get("verbas_somabase"), _he_extra)
     # Horarios de escala — mudam so o divisor do DSR (ETAPA 1110)
     escala_ids = _ids_horario_escala(id_cliente)
 
@@ -56912,7 +56984,11 @@ def _salvar_memorias_etapa1(id_empresa, anomes, cnpj_fmt, empresa_nm, linhas, id
             mf_rows  = [[Paragraph("ETAPA 1080 - MOVIMENTOS FIXOS", st_etapa), "", ""]]
             mf_spans = [("SPAN", (0, 0), (2, 0))]
             mf_achou = False
-            for rec in (mov_fixo_lista if intermitente_tem_horas else []):
+            # Quem tem "Soma na base" (hora extra) por último: a base usa os
+            # valores já calculados (mmVmm), e a ordem do banco não é garantida.
+            # sorted é estável — a ordem entre os demais não muda.
+            for rec in sorted((mov_fixo_lista if intermitente_tem_horas else []),
+                              key=lambda _r: 1 if (rubricas_info.get(int(_r.get("cod_verba") or 0)) or {}).get("verbas_somabase") else 0):
                 ok, motivo_enq = _enquadra_mov_fixo(rec, l)
                 if not ok:
                     continue
@@ -57209,7 +57285,12 @@ def _salvar_memorias_etapa1(id_empresa, anomes, cnpj_fmt, empresa_nm, linhas, id
                 elems.append(vt_tbl)
 
             # ── etapa 9 — lançamentos manuais (tab_mov) ────────
-            mov_func = tab_mov_dict.get(matr, [])
+            # Lançamento com "Soma na base" (hora extra) por último: a base da
+            # hora soma o que já foi calculado no mês, e uma 1003 digitada que
+            # viesse depois da 0073 ficaria fora (a ordem do banco não é
+            # garantida). sorted é estável — a ordem entre os demais não muda.
+            mov_func = sorted(tab_mov_dict.get(matr, []),
+                              key=lambda _r: 1 if (rubricas_info.get(int(_r.get("cod_verba") or 0)) or {}).get("verbas_somabase") else 0)
             # Verbas que o sistema calcula (INSS, IRRF, arredondamento) mas que
             # foram DIGITADAS no movimento: o digitado vale também nos totais
             # e no tab_total. Antes o tab_mov ficava com o digitado e o
@@ -59707,7 +59788,7 @@ def api_visualizar_calculo_dados():
     try:
         for cli_id in ([0] + ([id_cliente] if id_cliente else [])):
             r_rub = (supabase.table("tab_rubrica")
-                     .select("cod_rubr, dsc_rubr, tp_rubr, unid_verba, tpn_inc_cp, verbas_somabase")
+                     .select("cod_rubr, dsc_rubr, tp_rubr, unid_verba, tpn_inc_cp, verbas_somabase, is_hora_extra")
                      .eq("id_cliente", cli_id)
                      .execute())
             for row in (r_rub.data or []):
@@ -59719,9 +59800,16 @@ def api_visualizar_calculo_dados():
                         "unid":   str(row.get("unid_verba") or "V"),
                         "inc_cp": str(row.get("tpn_inc_cp") or ""),
                         "vsb":    str(row.get("verbas_somabase") or "").strip(),
+                        "is_he":  bool(row.get("is_hora_extra")),
                     }
     except Exception:
         pass
+    # Verbas do cliente na base da hora extra (he_base_extra), como no cálculo.
+    _he_extra_v = _he_base_extra(id_cliente)
+    if _he_extra_v:
+        for _ri_v in rubricas_info.values():
+            if _ri_v.get("is_he"):
+                _ri_v["vsb"] = _vsb_com_extra(_ri_v.get("vsb"), _he_extra_v)
     for cod, tp in [(1,"1"),(2,"1"),(30,"1"),(31,"1"),(132,"2"),(139,"2")]:
         rubricas_info.setdefault(cod, {"tp": tp, "dsc": "", "unid": "V", "inc_cp": ""})
     rubricas_info.setdefault(160, {"tp": "2", "dsc": "Desconto Adiantamento Quinzenal",

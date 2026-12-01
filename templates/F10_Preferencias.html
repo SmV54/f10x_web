@@ -243,6 +243,21 @@ body { font-family: var(--sans); background: var(--bg); color: var(--label); min
         <span class="feedback" id="fbAdtoInsalub"></span>
     </div>
 
+    <!-- Preferência: outras verbas na base da hora extra -->
+    <div class="pref-card">
+        <div class="pref-card-info">
+            <span class="pref-card-titulo">Hora Extra: Outras Verbas na Base</span>
+            <span class="pref-card-help">?<span class="tip">Verbas próprias da conta (ex.: 1003 Quebra de Caixa) que somam ao salário na base de TODAS as horas extras, além do "Soma na base" de cada verba de hora extra (insalubridade e periculosidade já entram por lá). Vale na folha e na rescisão a partir do próximo cálculo. Separe os códigos por vírgula; em branco, nenhuma.</span></span>
+        </div>
+        <div class="opcoes-row" style="align-items:center;gap:8px;">
+            <input type="text" id="heBaseExtra" value="{{ prefs.he_base_extra }}" placeholder="ex.: 1003"
+                   style="width:170px;padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font-family:var(--mono, monospace);">
+            <button type="button" id="heBaseExtraSalvar"
+                    style="padding:6px 14px;border:none;border-radius:6px;background:#2a7de1;color:#fff;font-weight:600;cursor:pointer;">Salvar</button>
+        </div>
+        <span class="feedback" id="fbHeBaseExtra"></span>
+    </div>
+
     <!-- Preferência 4: o que fazer com o afastado no adiantamento quinzenal -->
     <div class="pref-card largo" id="cardAdtoAfast">
         <div class="pref-card-info">
@@ -358,6 +373,18 @@ bindOpcoes('#numeradoOpcoes', 'menu_num', 'fbNum');
 bindOpcoes('#adtoInsalubOpcoes', 'adto_insalub', 'fbAdtoInsalub');
 bindOpcoes('#adtoAfastOpcoes',   'adto_afast',   'fbAdtoAfast');
 bindOpcoes('#adtoFeriasOpcoes',  'adto_ferias',  'fbAdtoFerias');
+
+// Hora extra: outras verbas na base — só códigos (4 dígitos), separados por vírgula.
+document.getElementById('heBaseExtraSalvar').addEventListener('click', async () => {
+    const el = document.getElementById('heBaseExtra');
+    const cods = (el.value.match(/\d+/g) || [])
+        .map(s => parseInt(s, 10)).filter(n => n > 0)
+        .filter((n, i, a) => a.indexOf(n) === i);
+    el.value = cods.map(n => String(n).padStart(4, '0')).join(', ');
+    const res = await savePref('he_base_ext', cods.join(','));
+    if (res.ok) fb('fbHeBaseExtra', '✓ Preferência salva');
+    else        fb('fbHeBaseExtra', res.msg || 'Erro ao salvar', true);
+});
 
 // ── Parâmetros de 5 opções: mostra só a atual, abre no clique ────────
 // Abertas o tempo todo as cinco roubam a tela dos outros parâmetros. O card
