@@ -46415,6 +46415,30 @@ def api_esocial_explicar_erro():
     return jsonify({"ok": True, **dica})
 
 
+def _fila_s1020_ident(observacao_erro):
+    """(codigo, descricao) da lotacao de uma remessa S-1020, lidos do PARAMS
+    gravado em observacao_erro - ex. ("001", "Lotação · FPAS 507 · desde 11/2026").
+    Devolve ("", "") se nao houver PARAMS (remessa antiga)."""
+    import json as _j
+    obs = str(observacao_erro or "").strip().split("|")[0]
+    if not obs.startswith("PARAMS:"):
+        return "", ""
+    try:
+        pj = _j.loads(obs[7:])
+    except Exception:
+        return "", ""
+    cod = str(pj.get("codLotacao") or "").strip()
+    if not cod:
+        return "", ""
+    partes = ["Lotação"]
+    if str(pj.get("fpas") or "").strip():
+        partes.append(f"FPAS {str(pj['fpas']).strip()}")
+    ini = str(pj.get("ini") or "").strip()
+    if len(ini) == 7:
+        partes.append(f"desde {ini[5:7]}/{ini[:4]}")
+    return cod, " · ".join(partes)
+
+
 @app.route("/esocial_fila")
 def esocial_fila():
     if not session.get("logado"):
@@ -46567,6 +46591,10 @@ def esocial_fila():
                         r["_verba_dsc"] = pj.get("dsc_rubr", "")
                 except Exception:
                     pass
+        elif lay == "1020":
+            # Mesmo padrao do S-1010 (codigo + descricao), em vez da competencia
+            # solta no lugar do funcionario (SMV 02/12/2026).
+            r["_verba_cod"], r["_verba_dsc"] = _fila_s1020_ident(r.get("observacao_erro"))
 
         _hg = str(r.get("hora_grava") or "").strip()
         _dg = str(r.get("data_grava") or "").strip()
@@ -46743,6 +46771,9 @@ def rel_esocial_fila_pdf():
             r["_lay_desc"] = (_S2230_FASE_LBL.get(str(r.get("flag1") or "").upper()[:1], "")
                               or r["_lay_desc"])
         r["_nome"]       = nomes.get(r.get("matricula"), "") if r.get("matricula") else ""
+        if lay == "1020":
+            _c20, _d20 = _fila_s1020_ident(r.get("observacao_erro"))
+            r["_ident_1020"] = f"{_c20}  {_d20}" if _c20 else ""
         r["_datacad"]    = _d8(r.get("data_cad"))
         _hg = str(r.get("hora_grava") or "").strip()
         _dg = str(r.get("data_grava") or "").strip()
@@ -46817,7 +46848,8 @@ def rel_esocial_fila_pdf():
 
     for r in rows:
         mat  = f"{int(r.get('matricula') or 0):06d}" if r.get("matricula") else ""
-        func = f"{mat}  {r['_nome']}" if mat and r["_nome"] else (mat or r.get("_periodo_fmt", ""))
+        func = (f"{mat}  {r['_nome']}" if mat and r["_nome"]
+                else (mat or r.get("_ident_1020") or r.get("_periodo_fmt", "")))
         lay_txt = f"{r['_lay_codigo']}  {r['_lay_desc']}"
         tbl_data.append([
             P(lay_txt),
