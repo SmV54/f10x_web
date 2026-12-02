@@ -401,7 +401,7 @@ tbody td.col-valor { font-variant-numeric: tabular-nums; }
             <div class="painel-header-titulo">Clientes <span style="font-weight:400;color:#94a3b8;text-transform:none;letter-spacing:0;">({{ clientes | length }})</span><span class="contador-online zero" id="contadorOnline" title="Clientes usando o sistema agora — clique para ver só eles" onclick="alternarSoOnline()"><span class="bolinha"></span><span id="qtdOnline">0</span> online</span></div>
             <div class="busca-wrap">
                 <span class="busca-icone">🔍</span>
-                <input class="input-busca" id="inputBusca" type="text" placeholder="Buscar cliente…" oninput="filtrarClientes()" autocomplete="off">
+                <input class="input-busca" id="inputBusca" type="text" placeholder="Buscar cliente (nome ou nº)…" oninput="filtrarClientes()" autocomplete="off">
             </div>
             <div class="controles-row">
                 <div class="controle-card">
@@ -723,7 +723,9 @@ function filtrarClientes() {
     let visiveis = 0;
     document.querySelectorAll('.cliente-card[data-nome]').forEach(card => {
         const nome = card.dataset.nome || '';
-        const okNome = !termo || nome.includes(termo);
+        // So numeros ("83", "0083", "000083") = busca pelo ID do cliente
+        const okNome = !termo || nome.includes(termo)
+            || (/^\d+$/.test(termo) && parseInt(termo, 10) === parseInt(card.dataset.id, 10));
         // cada checkbox marcado é uma restrição adicional (AND)
         const okVencida    = !soVencida    || card.classList.contains('limite-vencido');
         const okSemEmpresa = !soSemEmpresa || card.classList.contains('sem-empresa');
