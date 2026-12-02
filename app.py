@@ -62466,6 +62466,8 @@ def _gerar_contracheque_pdf(id_empresa, anomes, anomes_tipo, id_cliente,
     def _fqtd(qtd, unid, cod=0):
         if qtd == 999999:          # qtd especial = ignorar (item 5)
             return ""
+        if unid == "AV" and qtd > 0:     # avos do adiantamento do 13o
+            return f"{qtd}/12"
         if unid == "H" and qtd > 0:
             return f"{qtd // 60}h{qtd % 60:02d}"
         if unid == "D" and qtd > 0:
@@ -62608,6 +62610,25 @@ def _gerar_contracheque_pdf(id_empresa, anomes, anomes_tipo, id_cliente,
     bases_13f = (_bases_13final_por_mat(id_empresa, anomes, id_cliente)
                  if folha_tipo_mov == "1" else {})
 
+    # Adiantamento do 13o: avos na coluna QTD da verba 0017 (SMV 02/12/2026).
+    # Mesma conta do calculo (_avos_adm_adiant13: admissao + afastamentos ate
+    # dezembro), feita aqui para valer tambem nas folhas ja calculadas - o
+    # tab_mov grava a 0017 com qtd 0 e nao foi mexido (vai para o S-1200).
+    avos_ad13 = {}
+    if folha_tipo_mov == "A":
+        try:
+            _ano_a = int(str(anomes)[:4])
+            _af13_cc, _fal13_cc = _avos13_cache(id_empresa, id_cliente, _ano_a)
+            for _m in mov_data:
+                if any(int(v.get("cod_verba") or 0) == VERBA_ADIANT_13 for v in mov_data[_m]):
+                    avos_ad13[_m] = _avos_adm_adiant13(
+                        _ano_a, int(str(anomes)[4:6]),
+                        {"dtadm": func_info.get(_m, {}).get("dtadm", "")},
+                        _af13_cc.get(_m))
+        except Exception as _e_av:
+            print(f"[contracheque] avos adiant13: {_e_av}")
+            avos_ad13 = {}
+
     # ── Monta lista de funcionários com verbas ────────────
     all_funcs = []
     for mat in sorted(mov_data.keys()):
@@ -62626,6 +62647,9 @@ def _gerar_contracheque_pdf(id_empresa, anomes, anomes_tipo, id_cliente,
                 agg[cod] = {"cod":cod,"dsc":ri["dsc"],"tp":ri["tp"],
                              "unid":ri["unid"],"icp":ri["icp"],"ift":ri["ift"],
                              "iir":ri["iir"],"qtd":qtd,"val":val}
+        if avos_ad13.get(mat) and VERBA_ADIANT_13 in agg:
+            agg[VERBA_ADIANT_13]["qtd"]  = int(avos_ad13[mat])
+            agg[VERBA_ADIANT_13]["unid"] = "AV"
         verbas_all  = sorted(agg.values(), key=lambda x: x["cod"])
         verbas      = [v for v in verbas_all if v["cod"] <= 9900]
         verbas_info = [v for v in verbas_all if v["cod"] >  9900]
