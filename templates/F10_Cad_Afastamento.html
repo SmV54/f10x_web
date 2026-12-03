@@ -284,6 +284,11 @@ body { font-family: var(--sans); background: var(--bg); color: var(--label); min
                 onclick="abrirAjudaAfastamento()">Dúvida?</button>
     </div>
 
+    <!-- Folha Calculada/Fechada ou folha de 13º: o que esta tela aceita -->
+    <div id="aviso-folha" style="display:none; margin-bottom:14px; padding:12px 16px;
+        background:#fffbeb; border:1px solid #fcd34d; border-radius:10px;
+        font-size:13px; color:#92400e; line-height:1.55;"></div>
+
     <div class="pref-card">
 
         <div class="pref-secao-titulo">Funcionários</div>
@@ -338,7 +343,7 @@ body { font-family: var(--sans); background: var(--bg); color: var(--label); min
         <!-- Data Fim (opcional) -->
         <div class="opcao-linha">
             <div></div>
-            <div class="opcao-label">Data Fim &nbsp;<span class="opcional">opcional</span></div>
+            <div class="opcao-label">Data Fim &nbsp;<span class="opcional" id="lbl-fim-opc">opcional</span></div>
             <div class="opcao-valor">
                 <input type="text" id="data_fim" class="input-data"
                     placeholder="dd/mm/aaaa" maxlength="10"
@@ -512,6 +517,15 @@ body { font-family: var(--sans); background: var(--bg); color: var(--label); min
 <script>
 const ANOMES    = '{{ anomes_atual }}';   // YYYYMM
 const MATS_RAW  = '{{ mats_raw }}';
+// Folha Calculada/Fechada: a tela so registra o AFASTAMENTO ANTIGO (inicio e
+// fim antes do mes da folha). Folha de 13o (A = adiantamento, 1 = 13o final):
+// afastamento antigo nao entra. O servidor confere as mesmas regras.
+const FOLHA_SIT  = '{{ folha_sit_ativa }}';
+const FOLHA_TIPO = '{{ folha_tipo_ativa }}'.toUpperCase().slice(0, 1);
+const SO_ANTIGO  = FOLHA_SIT === 'C' || FOLHA_SIT === 'F';
+const FOLHA13    = FOLHA_TIPO === 'A' || FOLHA_TIPO === '1';
+const SIT_LABEL  = FOLHA_SIT === 'C' ? 'Calculada' : 'Fechada';
+const NOME13     = FOLHA_TIPO === 'A' ? 'Adiantamento do 13º' : '13º Salário';
 const matriculas = MATS_RAW
     ? MATS_RAW.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n))
     : [];
@@ -749,6 +763,16 @@ async function gravar() {
         campotxt4 = obs;
     }
 
+    // ── Folha Calculada/Fechada ou de 13º: regras do afastamento antigo ──
+    const _errFolha = erroRegraFolha(data1i, data1f);
+    if (_errFolha) {
+        showToast(_errFolha, 'erro');
+        const box = document.getElementById('erro-box');
+        box.textContent = '⚠ ' + _errFolha;
+        box.style.display = 'block';
+        return;
+    }
+
     // ── Data anterior ao mês da Folha Ativa ──
     const retro = ehRetroativa(data1i) || ehRetroativa(data1f);
     let gerarEsSaida   = true;   // remessa da saida  (mes do inicio)
@@ -883,6 +907,14 @@ async function carregarAbertos() {
     }
 
     const comAberto = matriculas.filter(m => ABERTOS[String(m)]);
+    if (SO_ANTIGO) {
+        // Folha Calculada/Fechada: retorno mexe no mes da folha, fica de fora.
+        rad.disabled = true;
+        lbl.style.opacity = '0.45';
+        hint.textContent = `Folha ${SIT_LABEL}: só afastamento antigo (o Retorno exige a folha Aberta).`;
+        montarListaAbertos();
+        return;
+    }
     if (comAberto.length) {
         rad.disabled = false;
         lbl.style.opacity = '1';
@@ -1084,6 +1116,41 @@ async function gravarRetorno() {
 
 carregarResumo();
 carregarAbertos();
+avisoFolhaAfast();
+
+function avisoFolhaAfast() {
+    const box = document.getElementById('aviso-folha');
+    const p = [];
+    if (SO_ANTIGO) document.getElementById('lbl-fim-opc').textContent = 'obrigatória';
+    if (SO_ANTIGO)
+        p.push(`🔒 <b>Folha ${SIT_LABEL}</b> — só é possível registrar <b>afastamento antigo</b>: `
+             + `<b>Data Início e Data Fim anteriores a ${folhaLabel()}</b> (Data Fim obrigatória). `
+             + `Afastamento que entra no mês da folha exige a folha Aberta.`);
+    if (FOLHA13)
+        p.push(`<b>Folha de ${NOME13}</b> — afastamento com data anterior a ${folhaLabel()} `
+             + `(afastamento antigo) não pode ser informado aqui. Troque para a folha `
+             + `<b>Normal</b> em Mês/Ano.`);
+    if (!p.length) return;
+    box.innerHTML = p.join('<br><br>');
+    box.style.display = 'block';
+}
+
+// Mesmas regras do servidor (api_afastamento_gravar), para avisar antes.
+function erroRegraFolha(data1i, data1f) {
+    const antigo = ehRetroativa(data1i) || ehRetroativa(data1f);
+    if (antigo && FOLHA13)
+        return `Afastamento com data anterior a ${folhaLabel()} não pode ser informado `
+             + `na folha de ${NOME13}. Troque para a folha Normal em Mês/Ano.`;
+    if (SO_ANTIGO) {
+        if (!data1f)
+            return `Folha ${SIT_LABEL}: informe a Data Fim — só é permitido afastamento `
+                 + `antigo, com as duas datas anteriores a ${folhaLabel()}.`;
+        if (data1i.slice(0,6) >= ANOMES || data1f.slice(0,6) >= ANOMES)
+            return `Folha ${SIT_LABEL}: o afastamento não pode entrar no mês da folha `
+                 + `(${folhaLabel()}). Data Início e Data Fim têm de ser anteriores.`;
+    }
+    return '';
+}
 </script>
 
 {% include '_ajuda_estilo.html' %}

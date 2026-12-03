@@ -25174,6 +25174,8 @@ def cad_afastamento():
         motivos=motivos,
         anomes_atual=str(session.get("anomes_atual") or ""),
         folha_tipo_ativa=str(session.get("anomes_tipo") or "N"),
+        # C/F: a tela abre so para o afastamento antigo (SMV 03/12/2026)
+        folha_sit_ativa=str(session.get("anomes_situacao") or ""),
     )
 
 
@@ -25185,10 +25187,15 @@ def api_afastamento_gravar():
     if not session.get("logado"):
         return jsonify({"ok": False, "msg": "Sessão expirada."})
 
+    # Folha Calculada/Fechada (SMV 03/12/2026): passa a aceitar o AFASTAMENTO
+    # ANTIGO - o que comecou e terminou antes do mes da folha ativa (registro
+    # para a Ficha de Registro, 13o e ferias). O que encosta no mes da folha
+    # mexeria no calculo dela, e continua exigindo a folha Aberta. Conferido
+    # abaixo, depois de ler as datas.
     sit = str(session.get("anomes_situacao") or "")
-    if sit in ("C", "F"):
-        sit_label = "Calculada" if sit == "C" else "Fechada"
-        return jsonify({"ok": False, "msg": f"Folha está {sit_label} — registro de afastamento não permitido."})
+    folha_bloq = sit in ("C", "F")
+    sit_label  = "Calculada" if sit == "C" else "Fechada"
+    tipo_folha = str(session.get("anomes_tipo") or "N").upper()[:1]
 
     data = request.get_json(force=True) or {}
     matriculas = data.get("matriculas", [])
@@ -25241,6 +25248,31 @@ def api_afastamento_gravar():
         data1f = None
     if not motivo:
         return jsonify({"ok": False, "msg": "Motivo não informado."})
+
+    # ── Afastamento antigo: regras da folha ativa (SMV 03/12/2026) ──────────
+    # Antigo = alguma data antes do mes da folha ativa.
+    antigo = bool(anomes_am and (data1i[:6] < anomes_am
+                                 or (data1f and data1f[:6] < anomes_am)))
+    # 1) Folha de 13o (adiantamento 'A' ou 13o final '1'): afastamento antigo
+    #    nao entra - ele muda os avos do 13o que esta sendo calculado.
+    if antigo and tipo_folha in ("A", "1"):
+        _nm13 = "Adiantamento do 13º" if tipo_folha == "A" else "13º Salário"
+        return jsonify({"ok": False, "msg":
+            f"Afastamento com data anterior a {folha_lbl} não pode ser informado "
+            f"na folha de {_nm13}. Troque para a folha Normal em Mês/Ano."})
+    # 2) Folha Calculada/Fechada: so o afastamento que comecou E terminou antes
+    #    do mes da folha. Data Fim obrigatoria, e nenhuma das duas datas no mes
+    #    da folha ativa (nem depois).
+    if folha_bloq:
+        if not data1f:
+            return jsonify({"ok": False, "msg":
+                f"Folha está {sit_label} — só é permitido afastamento antigo, "
+                f"com Data Fim informada e anterior a {folha_lbl}."})
+        if data1i[:6] >= anomes_am or data1f[:6] >= anomes_am:
+            return jsonify({"ok": False, "msg":
+                f"Folha está {sit_label} — o afastamento não pode entrar no mês "
+                f"da folha ({folha_lbl}): Data Início e Data Fim têm de ser "
+                f"anteriores a {folha_lbl}."})
 
     id_cliente = session.get("id_cliente")
     id_empresa = _get_id_empresa()
@@ -25298,7 +25330,11 @@ def api_afastamento_gravar():
                          f"de novo.")
             continue
 
-        _abertos = [a for a in _afast_ant if not str(a.get("data1f") or "").strip()]
+        # Afastamento antigo que TERMINA antes do inicio do que esta em aberto
+        # nao briga com ele (e o caso de quem esta afastado hoje e tem um
+        # afastamento de antes do sistema para registrar) - SMV 03/12/2026.
+        _abertos = [a for a in _afast_ant if not str(a.get("data1f") or "").strip()
+                    and not (data1f and data1f < str(a.get("data1i") or ""))]
         if _abertos:
             _ab = max(_abertos, key=lambda x: str(x.get("data1i") or ""))
             erros.append(f"Mat {mat_int}: já existe afastamento EM ABERTO desde "

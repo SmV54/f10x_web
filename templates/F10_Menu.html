@@ -774,7 +774,10 @@ const modulos = {
             // desalinhavam a secao inteira. A altura se resolve sozinha: a
             // .nav-itens e flex sem align-items, entao a linha estica junto.
             { nome: 'Afastamentos', itens: [
-                { icone: '🏥', nome: 'Lançar Afastamento',           href: '/select_funcionario?contexto=afastamento',    ok: true, classe: 'nav-fix2l', bloqueioFolha: true },
+                // Liberado com a folha Calculada/Fechada so para o AFASTAMENTO
+                // ANTIGO (inicio e fim antes do mes da folha) - a tela avisa e
+                // o servidor confere (SMV 03/12/2026).
+                { icone: '🏥', nome: 'Lançar Afastamento',           href: '/select_funcionario?contexto=afastamento',    ok: true, classe: 'nav-fix2l', permiteFolhaBloqueada: true },
                 // Card próprio, ao lado do Lançar: excluir não é uma opção de
                 // dentro do lançamento, é outra tarefa. E ela recusa o que já
                 // foi aceito no eSocial — lá o desfazer é o S-3000.
