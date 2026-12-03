@@ -13088,8 +13088,8 @@ SUPORTE_TELAS = {
     "/reabrir_folha":              "Fechar e Reabrir a Folha",
     "/fechar_folha":               "Fechar e Reabrir a Folha",
     # card 3 — Eventuais
-    "/select_funcionario?contexto=afastamento":   "Afastamentos e Acidente de Trabalho",
-    "/cad_afastamento":                           "Afastamentos e Acidente de Trabalho",
+    "/select_funcionario?contexto=afastamento":   ["Afastamentos e Acidente de Trabalho", "Afastamento Antigo para a Ficha de Registro"],
+    "/cad_afastamento":                           ["Afastamentos e Acidente de Trabalho", "Afastamento Antigo para a Ficha de Registro"],
     "/cad_excluir_afastamento":                   "Afastamentos e Acidente de Trabalho",
     "/select_funcionario?contexto=acidente":      "Afastamentos e Acidente de Trabalho",
     "/cad_acidente":                              "Afastamentos e Acidente de Trabalho",
