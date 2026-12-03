@@ -13183,6 +13183,7 @@ SUPORTE_TELAS = {
     "/rel_liquidos":               "Relatorios da Folha",
     "/resumo_folha":               "Relatorios da Folha",
     "/rel_custo":                  "Relatorios da Folha",
+    "/rel_simples":                "Relatorios da Folha",
     "/config_rel_verbas":          "Relatorios da Folha",
     "/rel_ficha_financeira":       "Relatorios da Folha",
     "/rel_lista_funcionarios":     "Relatorios de Cadastro",
@@ -61691,6 +61692,275 @@ def rel_liquidos_pdf():
 
 
 # =========================================================
+# RELATÓRIO PARA SIMPLES  (SMV 03/12/2026 — igual ao 6-S do Desktop)
+# =========================================================
+# Resumo dos 13 últimos meses até a folha ativa (11/2026 = 11/2025 a 11/2026),
+# juntando todas as folhas de cada mês (N, F, R, A e 1). Cada mês é o Resumo da
+# Folha com "Todas as folhas" — _resumo_folha_dados —, para os dois relatórios
+# nunca divergirem:
+#   Proventos   = proventos dos empregados (fora pró-labore e CI). Na folha do
+#                 13º final ("1") sai a verba 18 — o adiantamento já pago, que
+#                 entrou no mês do adiantamento —, senão ele conta duas vezes.
+#   FGTS        = o FGTS do Resumo (8%, aprendiz 2%), inclusive sobre o 13º.
+#   Pró-labore  = diretores e sócios: categorias 721, 722 e 723 (e quem tem a
+#                 102 sem categoria no cadastro).
+#   CI          = os demais contribuintes individuais (7xx: autônomos etc.).
+#   INSS Patronal = o "INSS Empresa" do Resumo (CP, RAT x FAP e terceiros, por
+#                 estabelecimento). Simples Nacional e MEI: zero (DAS).
+#   Total       = soma das cinco colunas.
+REL_SIMPLES_PROLABORE = ("721", "722", "723")
+
+
+def _rel_simples_meses(anomes_fim):
+    """Os 13 meses até anomes_fim, do mais antigo para o mais novo ('YYYYMM')."""
+    a, m = int(str(anomes_fim)[:4]), int(str(anomes_fim)[4:6])
+    meses = []
+    for _ in range(13):
+        meses.append(f"{a}{m:02d}")
+        m -= 1
+        if m == 0:
+            a, m = a - 1, 12
+    return meses[::-1]
+
+
+def _rel_simples_dados(id_empresa, id_cliente, anomes_fim):
+    meses = _rel_simples_meses(anomes_fim)
+
+    # Que meses têm folha calculada, e quais têm 13º: evita rodar o Resumo
+    # inteiro nos meses vazios (paginado: 1000 linhas por chamada).
+    tipos_mes = {}
+    try:
+        _off = 0
+        while True:
+            _ch = (supabase.table("tab_total").select("folha,folha_tipo")
+                   .eq("id_empresa", id_empresa)
+                   .gte("folha", int(meses[0])).lte("folha", int(meses[-1]))
+                   .order("id").range(_off, _off + 999).execute().data or [])
+            for r in _ch:
+                tipos_mes.setdefault(str(r.get("folha")), set()).add(
+                    str(r.get("folha_tipo") or "N").upper()[:1])
+            if len(_ch) < 1000:
+                break
+            _off += 1000
+    except Exception as e:
+        print(f"[rel_simples] falha ao ler tab_total: {e}")
+
+    cache = {}
+    linhas = []
+    tot = {"prov": 0, "fgts": 0, "prolab": 0, "ci": 0, "inss": 0, "total": 0}
+    for am in meses:
+        l = {"anomes": am, "mes_fmt": f"{am[4:6]}/{am[:4]}",
+             "tem13": bool(tipos_mes.get(am, set()) & {"A", "1"}),
+             "sem_folha": am not in tipos_mes,
+             "prov": 0, "fgts": 0, "prolab": 0, "ci": 0, "inss": 0}
+        if am in tipos_mes:
+            d = _resumo_folha_dados(id_empresa, id_cliente, am,
+                                    list(RESUMO_TIPOS_FOLHA), _cache=cache)
+            for mat, v in d["prov_por_mat"].items():
+                v -= d["desc18_por_mat"].get(mat, 0)
+                cat = d["cat_por_mat"].get(mat, "")
+                if cat in REL_SIMPLES_PROLABORE or (mat in d["mats_ci"] and not cat):
+                    l["prolab"] += v
+                elif mat in d["mats_ci"]:
+                    l["ci"] += v
+                else:
+                    l["prov"] += v
+            l["fgts"] = d["fgts_total_c"]
+            l["inss"] = d["inss_emp_total_c"]
+        l["total"] = l["prov"] + l["fgts"] + l["prolab"] + l["ci"] + l["inss"]
+        for k in tot:
+            tot[k] += l[k]
+        linhas.append(l)
+
+    pat = _inss_patronal_perc(id_empresa, anomes_fim, origem="rel_simples")
+    if pat["class_trib"] == "04":
+        regime = "MEI — sem INSS patronal em GPS (recolhe pelo DAS)"
+    elif pat["is_simples_ou_mei"]:
+        regime = "Optante pelo Simples Nacional — sem INSS patronal em GPS (recolhe pelo DAS)"
+    else:
+        regime = "Não optante pelo Simples Nacional"
+    return {
+        "linhas": linhas, "tot": tot, "regime": regime,
+        "periodo": f"{linhas[0]['mes_fmt']} a {linhas[-1]['mes_fmt']}",
+    }
+
+
+REL_SIMPLES_NOTA = (
+    "Todas as folhas de cada mês: mensal, férias, rescisões e 13º salário. "
+    "O 13º entra no mês em que foi pago: o adiantamento no mês do adiantamento e o "
+    "restante no mês do 13º final (sem a verba 0018, o adiantamento já pago). "
+    "Proventos = empregados. FGTS = depósito do mês, inclusive sobre o 13º. "
+    "Pró-labore = diretores e sócios (categorias 721, 722 e 723). "
+    "Contribuintes individuais = autônomos e demais categorias 7xx. "
+    "INSS patronal = o INSS Empresa do Resumo da Folha (CP, RAT x FAP e terceiros). "
+    "Mês sem folha calculada aparece zerado.")
+
+REL_SIMPLES_COLS = [("prov", "Total dos Proventos"), ("fgts", "FGTS"),
+                    ("prolab", "Pró-labore"), ("ci", "Contribuintes Individuais"),
+                    ("inss", "INSS Patronal"), ("total", "Total")]
+
+
+def _rel_simples_v(c):
+    """Valor sem o "R$": a tabela tem 7 colunas e o prefixo quebrava a linha."""
+    return _fmt_brl(c).replace("R$", "").strip()
+
+
+def _rel_simples_req():
+    """(id_empresa, id_cliente, anomes) da sessão, ou None sem folha ativa."""
+    anomes = str(session.get("anomes_atual") or "")
+    id_empresa = _get_id_empresa()
+    if len(anomes) != 6 or not id_empresa:
+        return None
+    return id_empresa, session.get("id_cliente"), anomes
+
+
+@app.route("/rel_simples")
+def rel_simples():
+    if not session.get("logado"):
+        return redirect("/")
+    req = _rel_simples_req()
+    dados = _rel_simples_dados(*req) if req else None
+    return render_template("F10_Rel_Simples.html", **_ctx_relatorio(),
+                           dados=dados, cols=REL_SIMPLES_COLS, nota=REL_SIMPLES_NOTA,
+                           fmt=_rel_simples_v)
+
+
+@app.route("/rel_simples_pdf")
+def rel_simples_pdf():
+    if not session.get("logado"):
+        return redirect("/")
+    req = _rel_simples_req()
+    if not req:
+        return "Nenhuma folha ativa.", 400
+    from io import BytesIO
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.lib.units import cm
+    from reportlab.lib.styles import ParagraphStyle
+
+    d = _rel_simples_dados(*req)
+    empresa_nm = str(session.get("empresa_info") or "")
+    cnpj_fmt   = _fmt_cnpj(str(session.get("cnpj_empresa") or ""))
+
+    def P(txt, fn="Helvetica", fs=8, align=0, col=colors.HexColor("#1f2937")):
+        st = ParagraphStyle("x", fontName=fn, fontSize=fs, alignment=align,
+                            textColor=col, leading=fs + 2)
+        return Paragraph(str(txt), st)
+
+    cab = ["Mês"] + [n.replace("Contribuintes Individuais", "Contrib.<br/>Individuais")
+                      .replace("Total dos Proventos", "Total dos<br/>Proventos")
+                     for _, n in REL_SIMPLES_COLS]
+    data = [[P(h, fn="Helvetica-Bold", align=(0 if i == 0 else 2))
+             for i, h in enumerate(cab)]]
+    for l in d["linhas"]:
+        mes = l["mes_fmt"] + (" (c/ 13º)" if l["tem13"] else "")
+        data.append([P(mes)] + [P(_rel_simples_v(l[k]), fn=("Helvetica-Bold" if k == "total" else "Helvetica"),
+                                   align=2) for k, _ in REL_SIMPLES_COLS])
+    data.append([P("TOTAL", fn="Helvetica-Bold")]
+                + [P(_rel_simples_v(d["tot"][k]), fn="Helvetica-Bold", align=2) for k, _ in REL_SIMPLES_COLS])
+
+    larg = [2.5*cm, 2.6*cm, 2.2*cm, 2.3*cm, 2.4*cm, 2.3*cm, 2.7*cm]   # = 17cm
+    tbl = Table(data, colWidths=larg, repeatRows=1)
+    n_ult = len(data) - 1
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND",    (0, 0), (-1, 0), colors.HexColor("#eaf1fb")),
+        ("LINEBELOW",     (0, 0), (-1, 0), 0.5, colors.HexColor("#dbe3ee")),
+        ("LINEBELOW",     (0, 1), (-1, -2), 0.3, colors.HexColor("#e2e8f0")),
+        ("LINEABOVE",     (0, n_ult), (-1, n_ult), 0.8, colors.HexColor("#94a3b8")),
+        ("BACKGROUND",    (0, n_ult), (-1, n_ult), colors.HexColor("#f1f5f9")),
+        ("TOPPADDING",    (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LEFTPADDING",   (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING",  (0, 0), (-1, -1), 3),
+        ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    titulo = f"Relatório para Simples — {d['periodo']} (13 meses)"
+    story = [_pdf_cabecalho(titulo, cnpj_fmt, empresa_nm, data_label="Emitido em"),
+             Spacer(1, 6), P(d["regime"], fn="Helvetica-Bold", fs=8.5),
+             Spacer(1, 3), P(REL_SIMPLES_NOTA, fs=7, col=colors.HexColor("#475569")),
+             Spacer(1, 8), tbl]
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=2*cm, rightMargin=2*cm,
+                            topMargin=1.5*cm, bottomMargin=1.5*cm)
+    doc.build(story, onFirstPage=_pdf_num_pagina, onLaterPages=_pdf_num_pagina)
+    buf.seek(0)
+    from flask import make_response
+    resp = make_response(buf.read())
+    resp.headers["Content-Type"] = "application/pdf"
+    resp.headers["Content-Disposition"] = f'inline; filename="Relatorio_Simples_{req[2]}.pdf"'
+    return resp
+
+
+@app.route("/rel_simples_xlsx")
+def rel_simples_xlsx():
+    if not session.get("logado"):
+        return redirect("/")
+    req = _rel_simples_req()
+    if not req:
+        return "Nenhuma folha ativa.", 400
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    d = _rel_simples_dados(*req)
+    empresa_nm = str(session.get("empresa_info") or "")
+    cnpj_fmt   = _fmt_cnpj(str(session.get("cnpj_empresa") or ""))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Relatório para Simples"
+    ws["A1"] = f"{empresa_nm} — CNPJ {cnpj_fmt}"
+    ws["A1"].font = Font(bold=True, size=13)
+    ws["A2"] = f"Relatório para Simples — {d['periodo']} (13 meses) — {d['regime']}"
+    ws["A2"].font = Font(bold=True)
+    ws["A3"] = REL_SIMPLES_NOTA
+    ws["A3"].font = Font(italic=True, size=9)
+
+    LC = 5
+    cab = ["Mês"] + [n for _, n in REL_SIMPLES_COLS]
+    azul = PatternFill("solid", fgColor="1F4E78")
+    fino = Side(style="thin", color="999999")
+    borda = Border(left=fino, right=fino, top=fino, bottom=fino)
+    for i, h in enumerate(cab, 1):
+        c = ws.cell(row=LC, column=i, value=h)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = azul
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+        c.border = borda
+    r = LC + 1
+    for l in d["linhas"] + [None]:
+        tot = l is None
+        src = d["tot"] if tot else l
+        rot = "TOTAL" if tot else l["mes_fmt"] + (" (c/ 13º)" if l["tem13"] else "")
+        c = ws.cell(row=r, column=1, value=rot)
+        c.border = borda
+        for i, (k, _) in enumerate(REL_SIMPLES_COLS, 2):
+            c = ws.cell(row=r, column=i, value=round(src[k] / 100, 2))
+            c.number_format = "#,##0.00"
+            c.border = borda
+        if tot:
+            for i in range(1, len(cab) + 1):
+                ws.cell(row=r, column=i).font = Font(bold=True)
+                ws.cell(row=r, column=i).fill = PatternFill("solid", fgColor="D9E1F2")
+        r += 1
+    for i, w in enumerate([16, 18, 14, 14, 18, 14, 18], 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = ws.cell(row=LC + 1, column=1)
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    from flask import make_response
+    resp = make_response(buf.read())
+    resp.headers["Content-Type"] = ("application/vnd.openxmlformats-officedocument."
+                                    "spreadsheetml.sheet")
+    resp.headers["Content-Disposition"] = f'attachment; filename="Relatorio_Simples_{req[2]}.xlsx"'
+    return resp
+
+
+# =========================================================
 # ANÁLISE DE CUSTO (por funcionário)
 # =========================================================
 # Custo da competência = o que a empresa DESEMBOLSA por aquele funcionário:
@@ -65530,8 +65800,12 @@ def _resumo_tipos_da_req(req_args):
     return tps or list(RESUMO_TIPOS_FOLHA)
 
 
-def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
+def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo, _cache=None):
     """Retorna dict com todos os dados agregados do resumo da folha.
+
+    _cache: dict reaproveitado entre chamadas seguidas (o Relatório para
+    Simples chama uma vez por mês, 13 vezes): guarda as rubricas, que não
+    mudam de um mês para o outro, para não reler o tab_rubrica a cada mês.
 
     anomes_tipo: um tipo ('N') ou uma lista deles (['N', 'F', 'R'...]) — o
     Resumo junta as folhas escolhidas na tela (SMV 06/11/2026). Cada linha do
@@ -65544,8 +65818,10 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
     # também precisam ter nome correto. Quando há vários registros para o mesmo
     # cod_rubr (cliente específico + padrão id_cliente=0), o do cliente sobrescreve.
     # Pagina em blocos: Supabase corta em 1000 linhas/chamada por padrão.
-    rubr_map = {}
-    for cli_id in ([0] + ([id_cliente] if id_cliente else [])):
+    _rubr_cache = (_cache or {}).get("rubr_map")
+    rubr_map = dict(_rubr_cache) if _rubr_cache is not None else {}
+    for cli_id in ([] if _rubr_cache is not None
+                   else [0] + ([id_cliente] if id_cliente else [])):
         offset = 0
         page_sz = 1000
         while True:
@@ -65583,6 +65859,8 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
     rubr_map.setdefault(101, {"dsc": "INSS",              "tp": "2", "inc_cp": "", "inc_irrf": "", "inc_fgts": ""})
     rubr_map.setdefault(102, {"dsc": "INSS CONT.INDIVIDUAL", "tp": "2", "inc_cp": "", "inc_irrf": "", "inc_fgts": ""})
     rubr_map.setdefault(120, {"dsc": "IRRF",              "tp": "2", "inc_cp": "", "inc_irrf": "", "inc_fgts": ""})
+    if _cache is not None and _rubr_cache is None:
+        _cache["rubr_map"] = dict(rubr_map)
     # A 139 vem do tab_rubrica com o nome real (DESCONTO REPOUSO REMUNERADO).
     # Havia aqui um setdefault chamando-a de "FGTS Provisionado" — sobra do
     # legado, em que a 139 guardava o FGTS. Hoje o calculo usa a 139 para as
@@ -65630,6 +65908,12 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
                 for r in mov_rows if int(r.get("cod_verba") or 0) == 160}
     base_irrf = 0
 
+    # Para o Relatório para Simples: proventos de cada pessoa (mesma regra do
+    # total_prov abaixo) e a verba 18 do 13º final — o adiantamento já pago,
+    # que lá é tirado para o 13º não contar duas vezes no ano.
+    prov_por_mat   = {}
+    desc18_por_mat = {}
+
     totais = {}
     todas_mats = set()
     emp_fgts_base = {}   # {matricula: base FGTS em centavos}
@@ -65672,6 +65956,10 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
         totais[cod]["valor"] += val
         totais[cod]["mats"].add(mat)
         rb_cod = rubr_map.get(cod, {})
+        if cod <= 9900 and rb_cod.get("tp", "1") == "1":
+            prov_por_mat[mat] = prov_por_mat.get(mat, 0) + val
+        if ft == "1" and cod == VERBA_13_DESC_ADTO:
+            desc18_por_mat[mat] = desc18_por_mat.get(mat, 0) + val
         if rb_cod.get("tp", "1") == "1" and cod <= 9900 and _inc(rb_cod, ft, "inc_irrf") == "11":
             base_irrf += val
         # Códigos que incidem, por tipo de folha — ver _cods_inc_fgts. Na
@@ -65746,6 +66034,7 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
     mats_aprendiz = set()
     mats_ci       = set()
     mats_sem_fgts = set()   # nao recolhem FGTS (7xx menos a 721, e a 901)
+    cat_por_mat   = {}
     if todas_mats:
         try:
             r_cat = (supabase.table("tab_cad")
@@ -65755,6 +66044,7 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
                      .execute())
             for row in (r_cat.data or []):
                 cat = str(row.get("codcateg") or "").strip()
+                cat_por_mat[row.get("matricula")] = cat
                 if cat == "103":
                     mats_aprendiz.add(row.get("matricula"))
                 if cat.isdigit() and 700 <= int(cat) <= 799:
@@ -65933,6 +66223,13 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo):
         "base_fgts_2":      _fmt_brl(base_fgts_2),
         "fgts2_calc":       _fmt_brl(fgts2_calc),
         "fgts_total_calc":  _fmt_brl(fgts8_calc + fgts2_calc),
+        # Relatório para Simples (centavos e por pessoa)
+        "fgts_total_c":     fgts8_calc + fgts2_calc,
+        "inss_emp_total_c": inss_emp_total,
+        "prov_por_mat":     prov_por_mat,
+        "desc18_por_mat":   desc18_por_mat,
+        "cat_por_mat":      cat_por_mat,
+        "mats_ci":          mats_ci,
         # INSS Empresa
         "base_inss_emp":    _fmt_brl(base_cp_patronal),
         "inss_emp_linhas":  inss_emp_linhas,
