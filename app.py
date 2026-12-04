@@ -12755,6 +12755,7 @@ def inserir_cliente_novo(cpf, nome, celular, email, senha):
 
     # O login le tab_usuario, entao o cliente recem-cadastrado PRECISA virar
     # usuario titular aqui — sem isso ele nao entra no proprio cadastro.
+    id_cliente_novo = None
     try:
         id_cliente_novo = ((resp.data or [{}])[0] or {}).get("id_cliente")
         if not id_cliente_novo:
@@ -12775,9 +12776,12 @@ def inserir_cliente_novo(cpf, nome, celular, email, senha):
         cel_fmt   = (f"({celular[:2]}) {celular[2:7]}-{celular[7:]}"
                      if len(celular) == 11 else celular)
         agora_fmt = _dt.now().strftime("%d/%m/%Y %H:%M")
+        id_fmt = (f"{int(id_cliente_novo):04d}" if id_cliente_novo
+                  else "(nao identificado)")
         msg_wa = (
             "*Folha10 — Novo cliente cadastrado*\n\n"
             f"Quando: {agora_fmt}\n\n"
+            f"ID do cliente: {id_fmt}\n"
             f"Nome: {nome}\n"
             f"CPF: {cpf_fmt}\n"
             f"Celular: {cel_fmt}\n"
