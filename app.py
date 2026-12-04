@@ -21420,6 +21420,27 @@ def _transf_criticar(id_cliente, id_empresa, anomes, d):
     if destino is None:
         erros.append("A empresa de destino não é deste cliente.")
 
+    # Aviso, não impede (SMV 04/12/2026): o MESMO CPF já ATIVO no destino.
+    # Cliente 30, empresa 29: a volta do PATRICK da empresa 36 foi transferida
+    # duas vezes (11/11 e 27/11) e ele ficou com duas matrículas ativas, cada
+    # uma com uma cópia do histórico.
+    _cpf = "".join(ch for ch in str(cad.get("cpf") or "") if ch.isdigit())
+    if len(_cpf) == 11 and destino is not None:
+        try:
+            q = (supabase.table("tab_cad").select("matricula, nome, nomer")
+                 .eq("id_empresa", id_dest).eq("cpf", _cpf).eq("situacao", "A"))
+            if id_cliente:
+                q = q.eq("id_cliente", id_cliente)
+            for _a in (q.execute().data or []):
+                _n = (_a.get("nome") or _a.get("nomer") or "").strip()
+                avisos.append(f"ATENÇÃO: o CPF deste funcionário já está ATIVO na empresa "
+                              f"de destino — matrícula {int(_a['matricula']):06d}"
+                              + (f" ({_n})" if _n else "")
+                              + ". Se ele já foi transferido, não transfira de novo: "
+                              "vai ficar com dois cadastros.")
+        except Exception as e:
+            print(f"[transf] conferir CPF no destino: {e}")
+
     # Aviso, não impede: férias NO MÊS da folha — o mesmo critério do Desktop.
     if mat in _transf_ferias_no_mes(id_empresa, anomes):
         avisos.append("Este funcionário tem férias lançadas no mês. A sugestão "
