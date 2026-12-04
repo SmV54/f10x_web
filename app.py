@@ -13124,6 +13124,8 @@ SUPORTE_TELAS = {
     "/cad_ferias":                                ["Ferias", "Ferias Coletivas", "Informar Ferias Antigas"],
     "/select_funcionario?contexto=ferias_antigas": ["Informar Ferias Antigas", "Ferias"],
     "/ferias_antigas":                            ["Informar Ferias Antigas", "Ferias"],
+    "/select_funcionario?contexto=alt_aquisitivo": "Alterar Periodo Aquisitivo das Ferias",
+    "/alt_aquisitivo":                            "Alterar Periodo Aquisitivo das Ferias",
     "/cad_mov_ferias":                            "Ferias",
     "/calc_ferias":                               ["Ferias", "Ferias Coletivas"],
     "/memoria_ferias":                            "Ferias",
@@ -23544,7 +23546,7 @@ def api_funcionarios_lista():
     # Contexto férias: intermitente (111) e não-empregado (acima de 700 —
     # pró-labore, sócio, diretor, estagiário) não têm férias a registrar.
     _contexto     = request.args.get("contexto", "").strip()
-    so_com_ferias = _contexto in ("ferias", "ferias_antigas")
+    so_com_ferias = _contexto in ("ferias", "ferias_antigas", "alt_aquisitivo")
 
     # Contexto imprimir contrato: so entra na lista quem TEM contrato lancado
     # (evento op1=1/op2=167). Sem isso a tela ofereceria funcionario para quem
@@ -25148,6 +25150,291 @@ def api_ferias_antigas_excluir():
 
 
 # =========================================================
+# ALTERAR PERÍODO AQUISITIVO DAS FÉRIAS  (SMV 04/12/2026)
+# =========================================================
+# Corrige o aquisitivo (data2i/data2f do tab_eventos op1=3) de férias já
+# gravadas — antigas ou lançadas. Não mexe no gozo, nos dias nem no cálculo.
+#
+# O S-2230 de férias leva o início do aquisitivo (perAquis/dtInicio, ver
+# _gerar_xml_s2230), e o XML é montado na hora do envio, lendo o tab_eventos:
+#   - remessa ainda sem recibo: basta alterar aqui, ela sai com a data nova;
+#   - remessa já aceita: nasce uma remessa nova de RETIFICAÇÃO (recibo_ref =
+#     recibo da última versão aceita), que vai pela Fila de Remessas;
+#   - sem remessa (férias antigas): só o registro local.
+# Férias da competência ativa já calculadas: as médias pelo aquisitivo (MAP)
+# mudam, então a tela pede para calcular as férias de novo.
+
+def _aa_remessas_2230(id_empresa, ids_ev):
+    """{id_evento: [remessas S-2230 de férias]} — fora as excluídas por S-3000."""
+    out = {}
+    if not ids_ev:
+        return out
+    rows = (supabase.table("tab_esocial")
+            .select("id_esocial, codigo2, flag1, recibo, recibo_ref, observacao_erro")
+            .eq("id_empresa", id_empresa).eq("layout", "2230")
+            .in_("codigo2", list(ids_ev))
+            .order("id_esocial")
+            .execute().data or [])
+    for r in rows:
+        if str(r.get("flag1") or "").upper()[:1] != "F":
+            continue
+        if str(r.get("observacao_erro") or "").upper().startswith("EXCLUIDO"):
+            continue
+        out.setdefault(int(r.get("codigo2") or 0), []).append(r)
+    return out
+
+
+def _aa_situacao_2230(remessas):
+    """(rótulo, recibo da última versão aceita, há remessa pendente).
+
+    Recibo de verdade é só número (1.1.0000000...). Há remessas antigas com o
+    texto do erro no campo ("E=   ERRO GERAL: ..."): essas não foram aceitas."""
+    def _aceito(r):
+        return bool(re.fullmatch(r"[\d.]{10,}", (r.get("recibo") or "").strip()))
+    aceitas   = [r for r in remessas if _aceito(r)]
+    pendentes = [r for r in remessas if not _aceito(r)]
+    rec = (aceitas[-1].get("recibo") or "").strip() if aceitas else ""
+    if pendentes and aceitas:
+        lbl = "Retificação pendente na Fila"
+    elif pendentes:
+        lbl = "Pendente na Fila"
+    elif aceitas:
+        lbl = "Enviado (recibo)"
+    else:
+        lbl = "Sem remessa"
+    return lbl, rec, bool(pendentes)
+
+
+def _aa_ler(id_cliente, id_empresa, matricula):
+    """Férias do funcionário com a situação do S-2230 de cada uma."""
+    r = (supabase.table("tab_eventos")
+         .select("id, folha, data1i, data1f, data2i, data2f, ref1, observacao")
+         .eq("id_cliente", id_cliente)
+         .eq("id_empresa", id_empresa)
+         .eq("matricula", matricula)
+         .eq("op1", 3)
+         .order("data1i")
+         .execute())
+    evs = r.data or []
+    rem = _aa_remessas_2230(id_empresa, [e["id"] for e in evs if e.get("id")])
+    itens = []
+    for ev in evs:
+        lbl, rec, _pend = _aa_situacao_2230(rem.get(ev.get("id"), []))
+        itens.append({
+            "id":     ev.get("id"),
+            "gozo_i": _fmt_dt(ev.get("data1i")),
+            "gozo_f": _fmt_dt(ev.get("data1f")),
+            "aq_i":   _fmt_dt(ev.get("data2i")),
+            "aq_f":   _fmt_dt(ev.get("data2f")),
+            "dias":   int(ev.get("ref1") or 0),
+            "antiga": str(ev.get("observacao") or "") == FERIAS_ANTIGA_MARCA,
+            "s2230":  lbl,
+            "recibo": bool(rec),
+        })
+    return itens
+
+
+@app.route("/alt_aquisitivo")
+def alt_aquisitivo():
+    if not session.get("logado"):
+        return redirect("/")
+    mats_raw = request.args.get("mats", "").strip()
+    mats = [int(m) for m in mats_raw.split(",") if m.strip().isdigit()]
+    if len(mats) != 1:
+        return redirect("/select_funcionario?contexto=alt_aquisitivo")
+    matricula  = mats[0]
+    id_empresa = _get_id_empresa()
+    func_nome, func_dtadm = "", ""
+    try:
+        r = (supabase.table("tab_cad")
+             .select("nome, nomer, dtadm")
+             .eq("id_empresa", id_empresa)
+             .eq("matricula", matricula)
+             .limit(1)
+             .execute())
+        if r.data:
+            func_nome = (r.data[0].get("nomer") or r.data[0].get("nome") or "").strip()
+            _adm = str(r.data[0].get("dtadm") or "").strip()
+            func_dtadm = _adm if len(_adm) == 8 and _adm.isdigit() else ""
+    except Exception:
+        pass
+    return render_template(
+        "F10_Alt_Aquisitivo.html",
+        versao=ler_versao(),
+        nome=session.get("nome", ""),
+        empresa=session.get("empresa_info", ""),
+        anomes_atual=str(session.get("anomes_atual") or ""),
+        matricula=matricula,
+        func_nome=func_nome,
+        func_dtadm=func_dtadm,
+    )
+
+
+@app.route("/api/alt_aquisitivo_lista")
+def api_alt_aquisitivo_lista():
+    if not session.get("logado"):
+        return jsonify({"ok": False, "msg": "Sessão expirada."})
+    try:
+        mat = int(request.args.get("matricula", ""))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "Matrícula inválida."})
+    try:
+        itens = _aa_ler(session.get("id_cliente"), _get_id_empresa(), mat)
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao ler as férias: {str(e)[:150]}"})
+    return jsonify({"ok": True, "itens": itens})
+
+
+@app.route("/api/alt_aquisitivo_gravar", methods=["POST"])
+def api_alt_aquisitivo_gravar():
+    if not session.get("logado"):
+        return jsonify({"ok": False, "msg": "Sessão expirada."})
+    sit = str(session.get("anomes_situacao") or "")
+    if sit in ("C", "F"):
+        return jsonify({"ok": False, "msg": "Folha está %s — alteração não permitida."
+                                            % ("Calculada" if sit == "C" else "Fechada")})
+    dados = request.get_json(force=True) or {}
+    try:
+        id_ev = int(dados.get("id"))
+        mat   = int(dados.get("matricula"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "Registro inválido."})
+    aq_i = _fa_para8(dados.get("aq_i"))
+    aq_f = _fa_para8(dados.get("aq_f"))
+    if not aq_i or not aq_f:
+        return jsonify({"ok": False, "msg": "Período aquisitivo: data inválida."})
+    if aq_f <= aq_i:
+        return jsonify({"ok": False, "msg": "No período aquisitivo o fim tem de ser "
+                                            "depois do início."})
+
+    id_cliente = session.get("id_cliente")
+    id_empresa = _get_id_empresa()
+    anomes     = str(session.get("anomes_atual") or "")
+
+    try:
+        todas = (supabase.table("tab_eventos")
+                 .select("id, folha, data1i, data1f, data2i, data2f")
+                 .eq("id_cliente", id_cliente).eq("id_empresa", id_empresa)
+                 .eq("matricula", mat).eq("op1", 3)
+                 .execute().data or [])
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao ler as férias: {str(e)[:150]}"})
+    ev = next((e for e in todas if int(e.get("id") or 0) == id_ev), None)
+    if not ev:
+        return jsonify({"ok": False, "msg": "Férias não encontradas para este funcionário."})
+
+    old_i = str(ev.get("data2i") or "")
+    old_f = str(ev.get("data2f") or "")
+    if (old_i, old_f) == (aq_i, aq_f):
+        return jsonify({"ok": False, "msg": "O período informado é o mesmo que já está gravado."})
+
+    gozo_i = str(ev.get("data1i") or "")
+    if len(gozo_i) == 8 and gozo_i < aq_i:
+        return jsonify({"ok": False, "msg":
+            f"O gozo começa em {_fmt_dt(gozo_i)}, antes do início do período "
+            f"aquisitivo informado ({_fmt_dt(aq_i)})."})
+
+    # Admissão e categoria (a categoria decide se o S-2230 leva o aquisitivo)
+    try:
+        cad = (supabase.table("tab_cad").select("dtadm, codcateg")
+               .eq("id_empresa", id_empresa).eq("matricula", mat)
+               .limit(1).execute().data or [{}])[0]
+    except Exception:
+        cad = {}
+    dtadm = str(cad.get("dtadm") or "").strip()
+    if len(dtadm) == 8 and dtadm.isdigit() and aq_i < dtadm:
+        return jsonify({"ok": False, "msg":
+            f"O período aquisitivo começa em {_fmt_dt(aq_i)}, antes da admissão "
+            f"({_fmt_dt(dtadm)})."})
+
+    # Outro aquisitivo que se cruze com este: só vale se for o MESMO período
+    # (férias fracionadas dividem o aquisitivo).
+    for o in todas:
+        if int(o.get("id") or 0) == id_ev:
+            continue
+        o_i, o_f = str(o.get("data2i") or ""), str(o.get("data2f") or "")
+        if len(o_i) != 8 or len(o_f) != 8 or (o_i, o_f) == (aq_i, aq_f):
+            continue
+        if aq_i <= o_f and aq_f >= o_i:
+            return jsonify({"ok": False, "msg":
+                f"O período {_fmt_dt(aq_i)} a {_fmt_dt(aq_f)} cruza com o aquisitivo "
+                f"das férias de {_fmt_dt(o.get('data1i'))} ({_fmt_dt(o_i)} a "
+                f"{_fmt_dt(o_f)}). Corrija aquele primeiro, ou use o mesmo período "
+                "se forem férias fracionadas."})
+
+    # S-2230: situação antes de gravar
+    try:
+        rem = _aa_remessas_2230(id_empresa, [id_ev]).get(id_ev, [])
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao consultar o S-2230: {str(e)[:150]}"})
+    _lbl, rec_ult, tem_pend = _aa_situacao_2230(rem)
+    try:
+        _categ = int(str(cad.get("codcateg") or "0").strip() or 0)
+    except (TypeError, ValueError):
+        _categ = 0
+    # So' o inicio do aquisitivo vai no S-2230 (e so' para empregado).
+    precisa_retif = bool(rec_ult) and not tem_pend and _categ < 500 and aq_i != old_i
+
+    try:
+        (supabase.table("tab_eventos")
+         .update({"data2i": aq_i, "data2f": aq_f})
+         .eq("id", id_ev).eq("id_empresa", id_empresa).execute())
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao gravar: {str(e)[:150]}"})
+
+    gravar_log("FERIAS", f"ALT aquisitivo ferias {_fmt_dt(gozo_i)}: "
+                         f"{_fmt_dt(old_i)}-{_fmt_dt(old_f)} -> "
+                         f"{_fmt_dt(aq_i)}-{_fmt_dt(aq_f)}", matricula=mat)
+
+    msgs = [f"Período aquisitivo alterado para {_fmt_dt(aq_i)} a {_fmt_dt(aq_f)}."]
+    if precisa_retif:
+        try:
+            agora = _agora_brasilia()
+            supabase.table("tab_esocial").insert({
+                "id_cliente": id_cliente,
+                "id_empresa": id_empresa,
+                "data_cad":   agora.strftime("%Y%m%d"),
+                "hora_cad":   agora.strftime("%H%M"),
+                "id_remessa": agora.strftime("%Y%m%d%H%M%S"),
+                "ano_mes":    int(anomes) if anomes.isdigit() else None,
+                "folha_tipo": "N",
+                "layout":     "2230",
+                "matricula":  mat,
+                "flag1":      "F",
+                "codigo2":    id_ev,
+                "recibo_ref": rec_ult,
+            }).execute()
+            gravar_log("ESOCIAL", f"Remessa S-2230 (retificacao do aquisitivo) criada: "
+                                  f"evento={id_ev} recibo_ref={rec_ult}", matricula=mat)
+            msgs.append("O S-2230 já enviado vai ser retificado: envie a remessa nova "
+                        "em eSocial → Fila de Remessas.")
+        except Exception as e:
+            msgs.append(f"ATENÇÃO: não foi possível criar a retificação do S-2230 "
+                        f"({str(e)[:120]}).")
+    elif tem_pend and _categ < 500:
+        msgs.append("O S-2230 que está na Fila sai com a data nova.")
+
+    # Férias desta competência já calculadas: as médias pelo aquisitivo mudam.
+    if anomes and str(ev.get("folha") or "") == anomes:
+        try:
+            _calc = (supabase.table("tab_total").select("matricula")
+                     .eq("id_empresa", id_empresa).eq("matricula", mat)
+                     .eq("folha", int(anomes)).eq("folha_tipo", "F")
+                     .limit(1).execute().data or [])
+        except Exception:
+            _calc = []
+        if _calc:
+            msgs.append("Estas férias já foram calculadas: calcule de novo em "
+                        "Calcular Férias (as médias pelo período aquisitivo mudam).")
+
+    try:
+        itens = _aa_ler(id_cliente, id_empresa, mat)
+    except Exception:
+        itens = []
+    return jsonify({"ok": True, "itens": itens, "msg": " ".join(msgs)})
+
+
+# =========================================================
 # AFASTAMENTO — TELA
 # =========================================================
 @app.route("/cad_afastamento")
@@ -26717,6 +27004,14 @@ _S2230_MOT_FERIAS = "15"     # Férias — Tabela 18 do eSocial
 _S2230_FASE_LBL = {"S": "Afast. saída", "R": "Afast. retorno", "F": "Férias"}
 
 
+def _s2230_fase_lbl(r):
+    """Rótulo da remessa S-2230 na Fila; a retificação (recibo_ref) diz que é."""
+    lbl = _S2230_FASE_LBL.get(str(r.get("flag1") or "").upper()[:1], "")
+    if lbl and str(r.get("recibo_ref") or "").strip():
+        lbl += " (retificação)"
+    return lbl
+
+
 def _s2230_dados_afast(es, ev):
     """(codMotAfast, dt_ini, dt_fim, infoMesmoMtv, tpAcidTransito, observacao).
 
@@ -26811,13 +27106,19 @@ def _gerar_xml_s2230(es, ev, func, empresa, tpAmb="1"):
         <codMotAfast>{x(cod)}</codMotAfast>{extra}
       </iniAfastamento>{fim}"""
 
+    # Retificação (Alterar Período Aquisitivo): a remessa nasce com o recibo da
+    # versão aceita em recibo_ref, e o evento vai com indRetif=2 + nrRecibo.
+    _rec_ref   = _re.sub(r'\s', '', str(es.get("recibo_ref") or ""))
+    ind_retif  = "2" if _rec_ref else "1"
+    nr_rec_xml = f"\n      <nrRecibo>{x(_rec_ref)}</nrRecibo>" if _rec_ref else ""
+
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <eSocial xmlns="http://www.esocial.gov.br/schema/evt/evtAfastTemp/v_S_01_03_00"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://www.esocial.gov.br/schema/evt/evtAfastTemp/v_S_01_03_00 evtAfastTemp_v_S_01_03_00.xsd">
   <evtAfastTemp Id="{evt_id}">
     <ideEvento>
-      <indRetif>1</indRetif>
+      <indRetif>{ind_retif}</indRetif>{nr_rec_xml}
       <tpAmb>{x(tpAmb)}</tpAmb>
       <procEmi>1</procEmi>
       <verProc>{_verproc_str()}</verProc>
@@ -33644,7 +33945,13 @@ def cad_cancelar_ferias():
                         .eq("layout", "2230")
                         .in_("codigo2", ids_ev)
                         .execute())
-                es_map = {es.get("codigo2"): es for es in (r_es.data or [])}
+                # Com a retificação do aquisitivo pode haver mais de uma
+                # remessa por férias: a que tem recibo é a que vale aqui.
+                es_map = {}
+                for es in (r_es.data or []):
+                    _cur = es_map.get(es.get("codigo2"))
+                    if not _cur or not (_cur.get("recibo") or "").strip():
+                        es_map[es.get("codigo2")] = es
 
                 for ev in eventos:
                     id_ev  = ev.get("id")
@@ -46608,7 +46915,7 @@ def esocial_fila():
         # As remessas de saida e de retorno do MESMO afastamento sao duas linhas
         # identicas na tela (mesmo layout, mesma matricula, mesma competencia).
         # O flag1 e' o que as distingue — sem ele nao da' para saber qual enviar.
-        r["_fase_2230"]   = (_S2230_FASE_LBL.get(str(r.get("flag1") or "").upper()[:1], "")
+        r["_fase_2230"]   = (_s2230_fase_lbl(r)
                              if str(r.get("layout") or "") == "2230" else "")
         r["_lay_href"]    = info[2]
         r["_lay_func"]    = info[3]
@@ -46805,8 +47112,7 @@ def rel_esocial_fila_pdf():
         # mesmo funcionario saem identicas no papel — mesmo layout, mesma
         # matricula, mesma competencia.
         if lay == "2230":
-            r["_lay_desc"] = (_S2230_FASE_LBL.get(str(r.get("flag1") or "").upper()[:1], "")
-                              or r["_lay_desc"])
+            r["_lay_desc"] = (_s2230_fase_lbl(r) or r["_lay_desc"])
         r["_nome"]       = nomes.get(r.get("matricula"), "") if r.get("matricula") else ""
         if lay == "1020":
             _c20, _d20 = _fila_s1020_ident(r.get("observacao_erro"))
