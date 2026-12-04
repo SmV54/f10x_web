@@ -13091,6 +13091,8 @@ SUPORTE_TELAS = {
     "/select_funcionario?contexto=afastamento":   ["Afastamentos e Acidente de Trabalho", "Afastamento Antigo para a Ficha de Registro"],
     "/cad_afastamento":                           ["Afastamentos e Acidente de Trabalho", "Afastamento Antigo para a Ficha de Registro"],
     "/cad_excluir_afastamento":                   "Afastamentos e Acidente de Trabalho",
+    "/select_funcionario?contexto=alt_afastamento": "Alterar Datas do Afastamento",
+    "/alt_afastamento":                           "Alterar Datas do Afastamento",
     "/select_funcionario?contexto=acidente":      "Afastamentos e Acidente de Trabalho",
     "/cad_acidente":                              "Afastamentos e Acidente de Trabalho",
     "/select_funcionario?contexto=alt_acidente":  "Afastamentos e Acidente de Trabalho",
@@ -33948,6 +33950,277 @@ def exec_excluir_afastamento():
                         + _quote(f"Afastamento de {_fmt_dt(di_log)} excluído."))
     except Exception as e:
         return redirect("/cad_excluir_afastamento?erro=" + _quote(str(e)[:180]))
+
+
+# =========================================================
+# ALTERAR AFASTAMENTO — datas  (SMV 04/12/2026)
+# =========================================================
+# Troca a Data Início e/ou a Data Fim de um afastamento (op1=6) já lançado,
+# cuidando dos S-2230 dele (saída 'S' e retorno 'R'):
+#   - SÓ altera se nenhum S-2230 dele foi ENVIADO (decisão do usuário): com
+#     recibo, ou enviado e aguardando o processamento, a alteração é recusada;
+#   - remessa ainda não enviada: fica, e só muda a competência (ano_mes) para
+#     a da data nova — o XML é montado no envio, lendo o tab_eventos; o retorno
+#     sai se a Data Fim for apagada, e nasce se ela for informada agora;
+#   - afastamento sem nenhum S-2230 (antigo, ou que não vai ao eSocial): só as
+#     datas.
+# Mesmas travas do lançamento: folha Aberta (Calculada/Fechada só se tudo for
+# antes do mês da folha), nada depois do mês da folha, sem sobrepor outro
+# afastamento nem férias.
+
+def _altaf_enviada(r):
+    """Remessa que já foi ao eSocial: tem recibo (só número; texto de erro no
+    campo não é recibo) ou está aguardando o processamento."""
+    if str(r.get("observacao_erro") or "").upper().startswith("AGUARDANDO"):
+        return True
+    return bool(re.fullmatch(r"[\d.]{10,}", (r.get("recibo") or "").strip()))
+
+
+def _altaf_remessas(id_empresa, ids_ev):
+    """{id_evento: [remessas S-2230 'S'/'R']} em ordem de criação."""
+    out = {}
+    if not ids_ev:
+        return out
+    for r in (supabase.table("tab_esocial")
+              .select("id_esocial, codigo2, flag1, recibo, observacao_erro, ano_mes")
+              .eq("id_empresa", id_empresa).eq("layout", "2230")
+              .in_("codigo2", list(ids_ev)).order("id_esocial")
+              .execute().data or []):
+        if str(r.get("flag1") or "").upper()[:1] in ("S", "R"):
+            out.setdefault(int(r.get("codigo2") or 0), []).append(r)
+    return out
+
+
+def _altaf_situacao(rems, fase):
+    """Rótulo do S-2230 de uma fase ('S' ou 'R') para a tela."""
+    rs = [r for r in rems if str(r.get("flag1") or "").upper()[:1] == fase]
+    if any(_altaf_enviada(r) for r in rs):
+        return "Enviado"
+    return "Na Fila" if rs else "—"
+
+
+def _altaf_plano(ev, rems, novo_i, novo_f):
+    """O que a alteração faz com os S-2230 (todos ainda não enviados):
+    mover    [(id_esocial, ano_mes novo)] remessas que mudam de competência
+    apagar_r [id_esocial] retorno que sai (Data Fim apagada)
+    nova_r   criar o retorno (Data Fim informada agora)"""
+    old_i = str(ev.get("data1i") or "")
+    old_f = str(ev.get("data1f") or "")
+    S = [r for r in rems if str(r.get("flag1") or "").upper()[:1] == "S"]
+    R = [r for r in rems if str(r.get("flag1") or "").upper()[:1] == "R"]
+    p = {"mover": [], "apagar_r": [], "nova_r": False}
+    if novo_i != old_i:
+        p["mover"] += [(r["id_esocial"], int(novo_i[:6])) for r in S]
+    if R:
+        if not novo_f:
+            p["apagar_r"] += [r["id_esocial"] for r in R]
+        elif novo_f != old_f:
+            p["mover"] += [(r["id_esocial"], int(novo_f[:6])) for r in R]
+    elif novo_f and S:
+        p["nova_r"] = True       # o afastamento vai ao eSocial e não tinha retorno
+    return p
+
+
+def _altaf_ler(id_cliente, id_empresa, matricula):
+    evs = (supabase.table("tab_eventos")
+           .select("id, op2, data1i, data1f, folha")
+           .eq("id_cliente", id_cliente).eq("id_empresa", id_empresa)
+           .eq("matricula", matricula).eq("op1", 6)
+           .order("data1i").execute().data or [])
+    evs = [e for e in evs if str(e.get("op2") or "").strip() != "203"]
+    rems = _altaf_remessas(id_empresa, [e["id"] for e in evs])
+    mot = _motivos_afastamento()
+    itens = []
+    for e in evs:
+        di, df = str(e.get("data1i") or ""), str(e.get("data1f") or "")
+        dias = (_fa_dias(di, df) if len(di) == 8 and len(df) == 8 else None)
+        cod = str(e.get("op2") or "").strip()
+        rr = rems.get(e["id"], [])
+        enviado = any(_altaf_enviada(r) for r in rr)
+        itens.append({
+            "enviado": enviado,
+            "id": e["id"], "ini": _fmt_dt(di), "fim": _fmt_dt(df) if df else "",
+            "dias": dias, "motivo": cod,
+            "motivo_txt": mot.get(cod, "") or mot.get(cod.zfill(2), "") or "",
+            "s_saida": _altaf_situacao(rr, "S"), "s_retorno": _altaf_situacao(rr, "R"),
+        })
+    return itens
+
+
+def _altaf_validar(ev, id_cliente, id_empresa, mat, novo_i, novo_f):
+    """Mensagem de erro, ou '' se as datas novas podem ser gravadas."""
+    anomes = str(session.get("anomes_atual") or "")
+    flb = f"{anomes[4:6]}/{anomes[:4]}" if anomes else ""
+    if novo_f and novo_f < novo_i:
+        return "Data Fim deve ser igual ou posterior à Data Início."
+    if anomes and novo_i[:6] > anomes:
+        return f"Data Início posterior à Folha Ativa ({flb})."
+    if anomes and novo_f and novo_f[:6] > anomes:
+        return f"Data Fim posterior à Folha Ativa ({flb})."
+    old_i = str(ev.get("data1i") or "")
+    old_f = str(ev.get("data1f") or "")
+    if (novo_i, novo_f or "") == (old_i, old_f):
+        return "As datas informadas são as mesmas que já estão gravadas."
+    sit = str(session.get("anomes_situacao") or "")
+    tipo = str(session.get("anomes_tipo") or "N").upper()[:1]
+    datas = [d for d in (old_i, old_f, novo_i, novo_f) if d]
+    if sit in ("C", "F"):
+        if not old_f or not novo_f or any(d[:6] >= anomes for d in datas):
+            return (f"Folha está {'Calculada' if sit == 'C' else 'Fechada'} — só dá para "
+                    f"alterar afastamento que começou e terminou antes de {flb}, "
+                    f"e as datas novas também têm de ser anteriores a {flb}.")
+    if tipo in ("A", "1") and any(d[:6] < anomes for d in datas):
+        return ("Na folha de 13º não se altera afastamento de meses anteriores "
+                "(muda os avos do 13º). Troque para a folha Normal em Mês/Ano.")
+    # Sobreposição com outros afastamentos (aberto conta até o fim) e férias
+    fim_n = novo_f or "99991231"
+    try:
+        outros = (supabase.table("tab_eventos").select("id, op1, op2, data1i, data1f")
+                  .eq("id_cliente", id_cliente).eq("id_empresa", id_empresa)
+                  .eq("matricula", mat).in_("op1", [3, 6]).execute().data or [])
+    except Exception as e:
+        return f"Erro ao conferir os outros lançamentos: {str(e)[:120]}"
+    for o in outros:
+        if int(o.get("id") or 0) == int(ev["id"]):
+            continue
+        if int(o.get("op1") or 0) == 6 and str(o.get("op2") or "").strip() == "203":
+            continue
+        o_i, o_f = str(o.get("data1i") or ""), str(o.get("data1f") or "")
+        if len(o_i) != 8:
+            continue
+        o_fim = o_f if len(o_f) == 8 else "99991231"
+        if novo_i <= o_fim and fim_n >= o_i:
+            tp = "férias já lançadas" if int(o.get("op1") or 0) == 3 else "outro afastamento"
+            return (f"As datas novas caem em cima de {tp} de {_fmt_dt(o_i)} a "
+                    f"{_fmt_dt(o_f) if len(o_f) == 8 else 'sem retorno'}.")
+    return ""
+
+
+@app.route("/alt_afastamento")
+def alt_afastamento():
+    if not session.get("logado"):
+        return redirect("/")
+    mats = [int(m) for m in request.args.get("mats", "").split(",") if m.strip().isdigit()]
+    if len(mats) != 1:
+        return redirect("/select_funcionario?contexto=alt_afastamento")
+    matricula, id_empresa = mats[0], _get_id_empresa()
+    func_nome, func_dtadm = "", ""
+    try:
+        r = (supabase.table("tab_cad").select("nome, nomer, dtadm")
+             .eq("id_empresa", id_empresa).eq("matricula", matricula).limit(1).execute())
+        if r.data:
+            func_nome = (r.data[0].get("nomer") or r.data[0].get("nome") or "").strip()
+            _adm = str(r.data[0].get("dtadm") or "").strip()
+            func_dtadm = _adm if len(_adm) == 8 and _adm.isdigit() else ""
+    except Exception:
+        pass
+    return render_template(
+        "F10_Alt_Afastamento.html", versao=ler_versao(),
+        nome=session.get("nome", ""), empresa=session.get("empresa_info", ""),
+        anomes_atual=str(session.get("anomes_atual") or ""),
+        matricula=matricula, func_nome=func_nome, func_dtadm=func_dtadm)
+
+
+@app.route("/api/alt_afast_lista")
+def api_alt_afast_lista():
+    if not session.get("logado"):
+        return jsonify({"ok": False, "msg": "Sessão expirada."})
+    try:
+        mat = int(request.args.get("matricula", ""))
+        return jsonify({"ok": True, "itens": _altaf_ler(session.get("id_cliente"),
+                                                         _get_id_empresa(), mat)})
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "Matrícula inválida."})
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao ler os afastamentos: {str(e)[:150]}"})
+
+
+def _altaf_req():
+    """(ev, rems, mat, novo_i, novo_f, id_cliente, id_empresa, erro) da requisição."""
+    d = request.get_json(force=True) or {}
+    try:
+        id_ev, mat = int(d.get("id")), int(d.get("matricula"))
+    except (TypeError, ValueError):
+        return (None,) * 7 + ("Registro inválido.",)
+    novo_i = _fa_para8(d.get("ini"))
+    novo_f = _fa_para8(d.get("fim")) if str(d.get("fim") or "").strip() else ""
+    if not novo_i:
+        return (None,) * 7 + ("Data Início inválida.",)
+    if str(d.get("fim") or "").strip() and not novo_f:
+        return (None,) * 7 + ("Data Fim inválida.",)
+    id_cliente, id_empresa = session.get("id_cliente"), _get_id_empresa()
+    ev = (supabase.table("tab_eventos").select("id, op2, data1i, data1f, folha")
+          .eq("id", id_ev).eq("id_cliente", id_cliente).eq("id_empresa", id_empresa)
+          .eq("matricula", mat).eq("op1", 6).limit(1).execute().data or [None])[0]
+    if not ev:
+        return (None,) * 7 + ("Afastamento não encontrado.",)
+    rems = _altaf_remessas(id_empresa, [id_ev]).get(id_ev, [])
+    return ev, rems, mat, novo_i, novo_f, id_cliente, id_empresa, ""
+
+
+@app.route("/api/alt_afast_gravar", methods=["POST"])
+def api_alt_afast_gravar():
+    if not session.get("logado"):
+        return jsonify({"ok": False, "msg": "Sessão expirada."})
+    try:
+        ev, rems, mat, novo_i, novo_f, id_cliente, id_empresa, erro = _altaf_req()
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao ler o afastamento: {str(e)[:150]}"})
+    if erro:
+        return jsonify({"ok": False, "msg": erro})
+    if any(_altaf_enviada(r) for r in rems):
+        return jsonify({"ok": False, "msg":
+            "O S-2230 deste afastamento já foi enviado ao eSocial — as datas não "
+            "podem ser alteradas aqui."})
+    erro = _altaf_validar(ev, id_cliente, id_empresa, mat, novo_i, novo_f)
+    if erro:
+        return jsonify({"ok": False, "msg": erro})
+
+    plano = _altaf_plano(ev, rems, novo_i, novo_f)
+
+    old_i, old_f = str(ev.get("data1i") or ""), str(ev.get("data1f") or "")
+    try:
+        (supabase.table("tab_eventos").update({"data1i": novo_i, "data1f": novo_f or None})
+         .eq("id", ev["id"]).eq("id_empresa", id_empresa).execute())
+    except Exception as e:
+        return jsonify({"ok": False, "msg": f"Erro ao gravar: {str(e)[:150]}"})
+    gravar_log("AFASTAMENTO", f"ALT afastamento {_fmt_dt(old_i)}-"
+                              f"{_fmt_dt(old_f) if old_f else 'aberto'} -> "
+                              f"{_fmt_dt(novo_i)}-{_fmt_dt(novo_f) if novo_f else 'aberto'}",
+               matricula=mat)
+
+    avisos = []
+    try:
+        for id_es, am in plano["mover"]:
+            (supabase.table("tab_esocial").update({"ano_mes": am})
+             .eq("id_esocial", id_es).eq("id_empresa", id_empresa).execute())
+        for id_es in plano["apagar_r"]:
+            _esocial_delete().eq("id_esocial", id_es).eq("id_empresa", id_empresa).execute()
+        agora = _agora_brasilia()
+        base = {"id_cliente": id_cliente, "id_empresa": id_empresa,
+                "data_cad": agora.strftime("%Y%m%d"), "hora_cad": agora.strftime("%H%M"),
+                "id_remessa": agora.strftime("%Y%m%d%H%M%S"),
+                "folha_tipo": "1" if str(session.get("anomes_tipo") or "") in ("1", "A") else "N",
+                "layout": "2230", "matricula": mat, "codigo2": ev["id"]}
+        if plano["nova_r"] and novo_f:
+            supabase.table("tab_esocial").insert({**base, "flag1": "R",
+                                                  "ano_mes": int(novo_f[:6])}).execute()
+            avisos.append(f"S-2230 de retorno criado na Fila ({novo_f[4:6]}/{novo_f[:4]}).")
+        if plano["apagar_r"]:
+            avisos.append("O S-2230 de retorno saiu da Fila (afastamento sem retorno).")
+        if plano["mover"]:
+            avisos.append("O S-2230 que está na Fila sai com as datas novas.")
+    except Exception as e:
+        avisos.append(f"ATENÇÃO: as datas foram gravadas, mas houve erro ao ajustar o "
+                      f"S-2230 ({str(e)[:120]}). Confira a Fila de Remessas.")
+
+    anomes = str(session.get("anomes_atual") or "")
+    if anomes and any(d and d[:6] >= anomes for d in (old_f or "99991231", novo_f or "99991231")):
+        avisos.append("O afastamento entra no mês da folha: calcule a folha de novo.")
+    msg = (f"Afastamento alterado para {_fmt_dt(novo_i)} a "
+           f"{_fmt_dt(novo_f) if novo_f else 'sem retorno'}. " + " ".join(avisos)).strip()
+    return jsonify({"ok": True, "msg": msg,
+                    "itens": _altaf_ler(id_cliente, id_empresa, mat)})
 
 
 # =========================================================

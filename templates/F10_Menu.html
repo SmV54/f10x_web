@@ -785,6 +785,9 @@ const modulos = {
                 // dentro do lançamento, é outra tarefa. E ela recusa o que já
                 // foi aceito no eSocial — lá o desfazer é o S-3000.
                 { icone: '🗑️', nome: 'Excluir Afastamento',          href: '/cad_excluir_afastamento',                   ok: true, classe: 'nav-fix2l', bloqueioFolha: true },
+                // Troca as datas; só se nenhum S-2230 dele foi enviado. Como o
+                // Lançar, aceita o afastamento antigo com a folha C/F.
+                { icone: '📅', nome: 'Alterar Datas do Afastamento', href: '/select_funcionario?contexto=alt_afastamento', ok: true, classe: 'nav-fix2l', permiteFolhaBloqueada: true },
                 { icone: '🚨', nome: 'Acidente — Informar CAT',      href: '/select_funcionario?contexto=acidente',        ok: true, classe: 'nav-fix2l' },
                 { icone: '✏️', nome: 'Acidente — Alterar/Excluir',   href: '/select_funcionario?contexto=alt_acidente',    ok: true, classe: 'nav-fix2l' },
                 { icone: '📋', nome: 'Acidente — Ficha',             href: '/select_funcionario?contexto=ficha_acidente',  ok: true, classe: 'nav-fix2l', permiteFolhaBloqueada: true },
