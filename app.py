@@ -25631,6 +25631,42 @@ def api_afastamento_gravar():
                          f"retorno antes de registrar um novo afastamento.")
             continue
 
+        # 3) SOBREPOSTO (SMV 04/12/2026): nenhum dia do afastamento novo pode
+        #    cair dentro de outro afastamento já fechado, nem dentro de férias.
+        #    Empresa 53, mat 8: 28/06-27/07/2026 e de novo 11/07-28/07/2026
+        #    (o mesmo atestado, o 2o lançado como afastamento antigo); e o dia
+        #    28/10/2026 lançado duas vezes. Sem retorno, o novo vai até o fim.
+        _novo_f = data1f or "99991231"
+        _sobre = None
+        for a in _afast_ant:
+            a_i, a_f = str(a.get("data1i") or ""), str(a.get("data1f") or "")
+            if len(a_i) == 8 and len(a_f) == 8 and data1i <= a_f and _novo_f >= a_i:
+                _sobre = ("afastamento", a_i, a_f, a.get("op2"))
+                break
+        if not _sobre:
+            try:
+                _q_fe = (supabase.table("tab_eventos").select("data1i, data1f")
+                         .eq("id_empresa", id_empresa).eq("matricula", mat_int)
+                         .eq("op1", 3))
+                if id_cliente:
+                    _q_fe = _q_fe.eq("id_cliente", id_cliente)
+                for a in (_q_fe.execute().data or []):
+                    a_i, a_f = str(a.get("data1i") or ""), str(a.get("data1f") or "")
+                    if len(a_i) == 8 and len(a_f) == 8 and data1i <= a_f and _novo_f >= a_i:
+                        _sobre = ("férias", a_i, a_f, None)
+                        break
+            except Exception:
+                pass
+        if _sobre:
+            _tp, a_i, a_f, a_mot = _sobre
+            _per_txt = (f"o período {_fmt_dt(data1i)} a {_fmt_dt(data1f)}" if data1f
+                        else f"o afastamento a partir de {_fmt_dt(data1i)} (sem retorno)")
+            erros.append(f"Mat {mat_int}: {_per_txt} cai em cima de "
+                         f"{'afastamento já lançado' if _tp == 'afastamento' else 'férias já lançadas'}"
+                         f" de {_fmt_dt(a_i)} a {_fmt_dt(a_f)}"
+                         f"{f' (motivo {a_mot})' if a_mot else ''} — não gravado.")
+            continue
+
         try:
             ev_row = {
                 "id_cliente": id_cliente,
@@ -25885,9 +25921,9 @@ def api_afastamento_retorno_gravar():
                  .eq("id_empresa", id_empresa).eq("matricula", mat_int).eq("op1", 6))
             if id_cliente:
                 q = q.eq("id_cliente", id_cliente)
-            _abertos = [a for a in (q.execute().data or [])
-                        if not str(a.get("data1f") or "").strip()
-                        and str(a.get("op2") or "").strip() != "203"]
+            _todos = [a for a in (q.execute().data or [])
+                      if str(a.get("op2") or "").strip() != "203"]
+            _abertos = [a for a in _todos if not str(a.get("data1f") or "").strip()]
         except Exception as e:
             erros.append(f"Mat {mat_int}: erro ao consultar afastamento ({str(e)[:60]})")
             continue
@@ -25902,6 +25938,30 @@ def api_afastamento_retorno_gravar():
         if data_ret < _ini:
             erros.append(f"Mat {mat_int}: retorno {_fmt_dt(data_ret)} é anterior ao "
                          f"início do afastamento ({_fmt_dt(_ini)}).")
+            continue
+
+        # Sem sobreposição (SMV 04/12/2026): o período fechado não pode cobrir
+        # outro afastamento nem férias já lançados.
+        _outros = [("afastamento já lançado", a) for a in _todos
+                   if a.get("id") != _ev.get("id")
+                   and len(str(a.get("data1f") or "")) == 8]
+        try:
+            _qf = (supabase.table("tab_eventos").select("data1i, data1f")
+                   .eq("id_empresa", id_empresa).eq("matricula", mat_int).eq("op1", 3))
+            if id_cliente:
+                _qf = _qf.eq("id_cliente", id_cliente)
+            _outros += [("férias já lançadas", a) for a in (_qf.execute().data or [])]
+        except Exception:
+            pass
+        _sob = next(((t, a) for t, a in _outros
+                     if len(str(a.get("data1i") or "")) == 8
+                     and len(str(a.get("data1f") or "")) == 8
+                     and _ini <= str(a["data1f"]) and data_ret >= str(a["data1i"])), None)
+        if _sob:
+            erros.append(f"Mat {mat_int}: o afastamento de {_fmt_dt(_ini)} a "
+                         f"{_fmt_dt(data_ret)} cai em cima de {_sob[0]} de "
+                         f"{_fmt_dt(_sob[1]['data1i'])} a {_fmt_dt(_sob[1]['data1f'])} "
+                         f"— retorno não registrado.")
             continue
 
         id_evento = _ev.get("id")
