@@ -12775,8 +12775,10 @@ def inserir_cliente_novo(cpf, nome, celular, email, senha):
                      if len(cpf) == 11 else cpf)
         cel_fmt   = (f"({celular[:2]}) {celular[2:7]}-{celular[7:]}"
                      if len(celular) == 11 else celular)
-        agora_fmt = _dt.now().strftime("%d/%m/%Y %H:%M")
-        id_fmt = (f"{int(id_cliente_novo):04d}" if id_cliente_novo
+        # O Render roda em UTC: sem o fuso, o "Quando" saia 3 horas adiantado.
+        from datetime import timezone as _tz, timedelta as _td
+        agora_fmt = _dt.now(_tz(_td(hours=-3))).strftime("%d/%m/%Y %H:%M")
+        id_fmt =(f"{int(id_cliente_novo):04d}" if id_cliente_novo
                   else "(nao identificado)")
         msg_wa = (
             "*Folha10 — Novo cliente cadastrado*\n\n"
