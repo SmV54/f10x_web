@@ -65960,6 +65960,19 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo, _cache=None
             prov_por_mat[mat] = prov_por_mat.get(mat, 0) + val
         if ft == "1" and cod == VERBA_13_DESC_ADTO:
             desc18_por_mat[mat] = desc18_por_mat.get(mat, 0) + val
+        # 101 = INSS do empregado; 102 = INSS do contribuinte individual
+        # (pró-labore). Cada um alimenta o seu quadro.
+        if cod == 101:
+            emp_inss[mat] = emp_inss.get(mat, 0) + val
+        if cod == 102:
+            emp_inss102[mat] = emp_inss102.get(mat, 0) + val
+        # 13º final: as bases vêm do tab_total (ver depois do laço). O cálculo
+        # do 13º não olha incidência — a base é o 13º bruto inteiro — e a 0011
+        # está sem incidência no tab_rubrica: somando por incidência, a base do
+        # INSS saía só com o quinquênio (cliente 4, empresa 9, 12/2026: 425,00
+        # em vez de 8.387,00).
+        if ft == "1":
+            continue
         if rb_cod.get("tp", "1") == "1" and cod <= 9900 and _inc(rb_cod, ft, "inc_irrf") == "11":
             base_irrf += val
         # Códigos que incidem, por tipo de folha — ver _cods_inc_fgts. Na
@@ -65977,12 +65990,35 @@ def _resumo_folha_dados(id_empresa, id_cliente, anomes, anomes_tipo, _cache=None
             if cod <= 9900:
                 emp_base_cp_prov[mat] = (emp_base_cp_prov.get(mat, 0)
                                          + (val if rb_cod.get("tp") == "1" else -val))
-        # 101 = INSS do empregado; 102 = INSS do contribuinte individual
-        # (pró-labore). Cada um alimenta o seu quadro.
-        if cod == 101:
-            emp_inss[mat] = emp_inss.get(mat, 0) + val
-        if cod == 102:
-            emp_inss102[mat] = emp_inss102.get(mat, 0) + val
+
+    # Bases do 13º final, como o cálculo gravou: INSS e IRRF sobre o 13º bruto,
+    # FGTS sobre o bruto menos o adiantamento (verba 18) — ver
+    # _calc_13_final_func.
+    if "1" in tipos:
+        _mats_13 = {r.get("matricula") for r in mov_rows
+                    if str(r.get("folha_tipo") or "N").upper() == "1"}
+        try:
+            _tt13 = (supabase.table("tab_total")
+                     .select("matricula,valor_base_inss_semlimite,"
+                             "valor_irrf_basetotal,valor_base_fgts")
+                     .eq("id_empresa", id_empresa)
+                     .eq("folha", int(anomes))
+                     .eq("folha_tipo", "1")
+                     .eq("situacao", "A")
+                     .execute().data or [])
+        except Exception as e:
+            print(f"[resumo_folha] falha ao ler tab_total do 13o: {e}")
+            _tt13 = []
+        for _t in _tt13:
+            _m = _t.get("matricula")
+            if _m not in _mats_13:
+                continue
+            _bi = int(_t.get("valor_base_inss_semlimite") or 0)
+            emp_base_cp[_m]      = emp_base_cp.get(_m, 0) + _bi
+            emp_base_cp_prov[_m] = emp_base_cp_prov.get(_m, 0) + _bi
+            emp_fgts_base[_m]    = (emp_fgts_base.get(_m, 0)
+                                    + int(_t.get("valor_base_fgts") or 0))
+            base_irrf += int(_t.get("valor_irrf_basetotal") or 0)
 
     proventos = []
     descontos = []
